@@ -8,8 +8,12 @@ const r = express.Router();
 
 r.get('/sync/pull', wrap(async (req) => {
   const serverTime = new Date().toISOString();
-  const since = req.query.since ? new Date(req.query.since) : new Date(0);
-  const full = !req.query.since;
+  // accept an ISO date or a millisecond number (older app versions); anything unreadable = full sync
+  const raw = req.query.since;
+  let since = raw ? new Date(/^\d+$/.test(raw) ? Number(raw) : raw) : null;
+  if (since && Number.isNaN(since.getTime())) since = null;
+  const full = !since;
+  if (!since) since = new Date(0);
   const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
   // Small overlap so a write committing during the last pull is not missed
   const s = new Date(since.getTime() - 5000).toISOString();
