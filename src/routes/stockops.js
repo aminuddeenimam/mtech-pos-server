@@ -217,7 +217,7 @@ async function loadTake(db, id) {
   if (!rows[0]) return null;
   const t = rows[0];
   const lines = await db.query(
-    `SELECT tl.*, p.name, p.brand, p.category, p.barcode, p.cost_price AS current_cost, COALESCE(s.qty,0) AS system_qty,
+    `SELECT tl.*, p.name, p.brand, p.category, p.barcode, p.cost_price AS current_cost, p.retail_price, COALESCE(s.qty,0) AS system_qty,
             u.name AS counted_by_name
      FROM stock_take_lines tl JOIN products p ON p.id = tl.product_id
      LEFT JOIN stock s ON s.product_id = tl.product_id AND s.location_id = $2 LEFT JOIN users u ON u.id = tl.counted_by
@@ -226,7 +226,8 @@ async function loadTake(db, id) {
   const out = lines.rows.map((l) => {
     const expected = t.status === 'applied' ? l.expected_qty : (l.counted_qty == null ? l.system_qty : l.expected_qty);
     const diff = l.counted_qty == null ? null : l.counted_qty - expected;
-    const cost = t.status === 'applied' ? Number(l.unit_cost) : Number(l.current_cost);
+    // value gaps at cost; if no cost price is known yet, at the owner's selling price
+    const cost = (t.status === 'applied' ? Number(l.unit_cost) : Number(l.current_cost)) || Number(l.retail_price);
     return { ...l, expected, diff, diff_value: diff == null ? null : money(diff * cost) };
   });
   const counted = out.filter((l) => l.counted_qty != null);
