@@ -272,3 +272,23 @@ test('owner: change password, opening debt balance, AI off without key', async (
   await ok('owner', 'PUT', `/users/${ids.cashier}`, { active: false });
   assert.equal((await call(null, 'POST', '/auth/login', { username: 'sani', password: 'secret1' })).status, 403);
 });
+
+test('mark-up: selling above/below owner price, staff share', async () => {
+  tokens.cashier2 = (await ok('owner', 'POST', '/users', { name: 'Bello', username: 'bello', password: 'secret1', role: 'cashier', locationId: 1 }), (await call(null, 'POST', '/auth/login', { username: 'bello', password: 'secret1' })).token);
+  await ok('owner', 'PUT', '/settings/sales', { value: { cashierMaxDiscountPct: 10, markupStaffSharePct: 50, loyaltyPointsPer1000: 0 } });
+  await ok('manager', 'POST', '/products', { clientId: 'mk', name: 'Markup test item', costPrice: 1000, retailPrice: 2000, wholesalePrice: 1500, qty: 20 });
+  const pid = (await ok('manager', 'GET', '/products')).products.find((p) => p.name === 'Markup test item').id;
+  // sells 3 at 2,500 (owner price 2,000) => +1,500 mark-up; 1,000 over wholesale x3 = 3,000
+  await ok('cashier2', 'POST', '/sales', { clientId: 'mk1', lines: [{ productId: pid, qty: 3, unitPrice: 2500 }], payments: [{ method: 'cash', amount: 7500 }] });
+  // sells 1 at 1,800 => -200
+  await ok('cashier2', 'POST', '/sales', { clientId: 'mk2', lines: [{ productId: pid, qty: 1, unitPrice: 1800 }], payments: [{ method: 'cash', amount: 1800 }] });
+  const r = await ok('manager', 'GET', '/reports/markup');
+  const b = r.staff.find((s) => s.name === 'Bello');
+  assert.equal(Number(b.markup_up), 1500);
+  assert.equal(Number(b.markup_down), -200);
+  assert.equal(Number(b.markup_net), 1300);
+  assert.equal(Number(b.over_wholesale), 3000 + 300);
+  assert.equal(b.staff_share, 750);
+  assert.equal(r.belowOwnerPrice[0].name, 'Markup test item');
+  assert.equal((await call('cashier2', 'GET', '/reports/markup')).status, 403);
+});

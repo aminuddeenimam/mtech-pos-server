@@ -55,17 +55,22 @@ r.post('/sales', wrap(async (req) => {
       const productId = await resolveId(db, 'products', l.productId, l.productClientId);
       const qty = int(l.qty);
       if (qty <= 0) throw bad(`Quantity for ${l.name || 'an item'} must be at least 1`);
-      let cost = 0, name = l.name;
+      let cost = 0, name = l.name, listPrice = null, wholesale = null;
       if (productId) {
-        const p = (await db.query('SELECT name, cost_price FROM products WHERE id = $1', [productId])).rows[0];
-        if (p) { cost = Number(p.cost_price); name = name || p.name; }
+        const p = (await db.query('SELECT name, cost_price, retail_price, wholesale_price FROM products WHERE id = $1', [productId])).rows[0];
+        if (p) {
+          cost = Number(p.cost_price); name = name || p.name; wholesale = Number(p.wholesale_price) || null;
+          // the owner's set price for this kind of sale; the app may send the price it showed (offline)
+          listPrice = l.listPrice != null ? money(l.listPrice)
+            : (b.priceLevel === 'wholesale' && Number(p.wholesale_price) > 0 ? Number(p.wholesale_price) : Number(p.retail_price));
+        }
       }
       if (!name) throw bad('Every line needs a name');
       const unitPrice = money(l.unitPrice);
       const discount = Math.min(money(l.discount), money(unitPrice * qty));
       const lineTotal = money(unitPrice * qty - discount);
       subtotal += unitPrice * qty; lineDiscounts += discount; costTotal += cost * qty;
-      lines.push({ productId, name, qty, unitPrice, discount, lineTotal, cost });
+      lines.push({ productId, name, qty, unitPrice, discount, lineTotal, cost, listPrice, wholesale });
     }
     subtotal = money(subtotal);
     const orderDiscount = Math.min(money(b.discount), money(subtotal - lineDiscounts));
@@ -112,9 +117,9 @@ r.post('/sales', wrap(async (req) => {
 
     for (const l of lines) {
       await db.query(
-        `INSERT INTO sale_lines_v2 (sale_id, product_id, name, qty, unit_price, discount, line_total, cost_price)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [sale.id, l.productId, l.name, l.qty, l.unitPrice, l.discount, l.lineTotal, l.cost]
+        `INSERT INTO sale_lines_v2 (sale_id, product_id, name, qty, unit_price, discount, line_total, cost_price, list_price, wholesale_price)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+        [sale.id, l.productId, l.name, l.qty, l.unitPrice, l.discount, l.lineTotal, l.cost, l.listPrice, l.wholesale]
       );
       if (l.productId) {
         const after = await moveStock(db, { productId: l.productId, locationId: loc, change: -l.qty, reason: 'sale', refType: 'sale', refId: sale.id, userId: req.user.userId, timestamp: ts });

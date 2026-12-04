@@ -108,6 +108,47 @@ r.get('/reports/summary', wrap(async (req) => {
   return summary(req, loc, from, to);
 }));
 
+// Mark-up: selling above (or below) the owner's set price, and the gap to the wholesale price.
+// Per line: markup = (price actually charged per unit - owner's price) x qty kept (returns excluded).
+r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
+  const { from, to } = range(req);
+  const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
+  const P = [from, to, loc];
+  const base = `FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id
+     WHERE s.status = 'completed' AND sl.list_price IS NOT NULL AND s.timestamp >= $1 AND s.timestamp < $2
+       AND ($3::int IS NULL OR s.location_id = $3)`;
+  const m = `((sl.line_total / NULLIF(sl.qty,0)) - sl.list_price) * (sl.qty - sl.returned_qty)`;
+  const w = `CASE WHEN sl.wholesale_price > 0 THEN ((sl.line_total / NULLIF(sl.qty,0)) - sl.wholesale_price) * (sl.qty - sl.returned_qty) ELSE 0 END`;
+  const cols = `COALESCE(SUM(GREATEST(${m},0)),0) AS markup_up, COALESCE(SUM(LEAST(${m},0)),0) AS markup_down,
+                COALESCE(SUM(${m}),0) AS markup_net, COALESCE(SUM(${w}),0) AS over_wholesale,
+                COUNT(*) FILTER (WHERE ${m} > 0)::int AS lines_above, COUNT(*) FILTER (WHERE ${m} < 0)::int AS lines_below,
+                COALESCE(SUM(sl.qty - sl.returned_qty),0)::int AS qty, COALESCE(SUM(sl.line_total),0) AS revenue`;
+  const totals = (await pool.query(`SELECT ${cols} ${base}`, P)).rows[0];
+  const salesCfg = (await pool.query("SELECT value FROM settings WHERE key = 'sales'")).rows[0]?.value || {};
+  const share = Number(salesCfg.markupStaffSharePct || 0);
+  const staff = (await pool.query(
+    `SELECT u.id, u.name, ${cols} ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN users u ON u.id = s.user_id')}
+     GROUP BY u.id ORDER BY markup_net DESC`, P
+  )).rows.map((x) => ({ ...x, staff_share: money(Math.max(Number(x.markup_up), 0) * share / 100) }));
+  const products = (await pool.query(
+    `SELECT sl.product_id, sl.name, ${cols} ${base} GROUP BY sl.product_id, sl.name ORDER BY markup_net DESC LIMIT 50`, P
+  )).rows;
+  const branches = (await pool.query(
+    `SELECT l.id, l.name, ${cols} ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN locations l ON l.id = s.location_id')}
+     GROUP BY l.id ORDER BY markup_net DESC`, P
+  )).rows;
+  const byDay = (await pool.query(
+    `SELECT to_char(date_trunc('day', s.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS day, COALESCE(SUM(${m}),0) AS markup_net ${base} GROUP BY 1 ORDER BY 1`, P
+  )).rows;
+  const below = (await pool.query(
+    `SELECT s.id AS sale_id, s.receipt_no, s.timestamp, u.name AS staff, sl.name, sl.qty, sl.list_price,
+            ROUND(sl.line_total / NULLIF(sl.qty,0), 2) AS sold_at, ${m} AS markup
+     ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id LEFT JOIN users u ON u.id = s.user_id')} AND ${m} < 0
+     ORDER BY ${m} LIMIT 50`, P
+  )).rows;
+  return { from, to, staffSharePct: share, totals: { ...totals, staff_share_total: money(Number(totals.markup_up) * share / 100) }, staff, products, branches, byDay, belowOwnerPrice: below };
+}));
+
 // Products that are not selling: in stock but no sales in N days
 r.get('/reports/slow-movers', requireRole('manager'), wrap(async (req) => {
   const loc = branchOf(req);

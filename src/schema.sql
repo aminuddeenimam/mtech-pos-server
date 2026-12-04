@@ -186,6 +186,8 @@ CREATE TABLE IF NOT EXISTS sale_lines_v2 (
   cost_price NUMERIC(14,2) NOT NULL DEFAULT 0,      -- snapshot, for profit
   returned_qty INTEGER NOT NULL DEFAULT 0
 );
+ALTER TABLE sale_lines_v2 ADD COLUMN IF NOT EXISTS list_price NUMERIC(14,2);      -- owner's set price (retail or wholesale, per the sale) at the time
+ALTER TABLE sale_lines_v2 ADD COLUMN IF NOT EXISTS wholesale_price NUMERIC(14,2); -- wholesale price at the time
 CREATE INDEX IF NOT EXISTS idx_sale_lines_sale ON sale_lines_v2(sale_id);
 CREATE INDEX IF NOT EXISTS idx_sale_lines_product ON sale_lines_v2(product_id);
 
