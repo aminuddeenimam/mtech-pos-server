@@ -1,0 +1,274 @@
+// End-to-end tests against a real Postgres. Run: DATABASE_URL=... JWT_SECRET=x node --test test/
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-secret';
+const pool = require('../src/db');
+const app = require('../src/app');
+const { initDatabase } = require('../src/init');
+
+let base, server;
+const tokens = {};
+const ids = {};
+
+async function call(who, method, path, body) {
+  const res = await fetch(base + path, {
+    method,
+    headers: { 'content-type': 'application/json', ...(tokens[who] ? { authorization: 'Bearer ' + tokens[who] } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json();
+  return { status: res.status, ...data };
+}
+const ok = async (...a) => { const r = await call(...a); assert.ok(r.status < 300, `${a[1]} ${a[2]} -> ${r.status} ${r.error || ''}`); return r; };
+const n = Number;
+
+test.before(async () => {
+  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  // simulate the v1 database that exists on Neon today
+  await pool.query(`
+    CREATE TABLE locations (id SERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('owner','staff')), location_id INTEGER REFERENCES locations(id), created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT);
+    CREATE TABLE sales (id SERIAL PRIMARY KEY);
+    INSERT INTO locations (name) VALUES ('M-Tech General Merchandise'), ('Mujahid Comms');
+  `);
+  await initDatabase();
+  await initDatabase(); // must be safe to run twice
+  server = app.listen(0);
+  base = `http://127.0.0.1:${server.address().port}/api`;
+});
+test.after(async () => { server.close(); await pool.end(); });
+
+test('migration: old tables gone, 5 branches, owner created', async () => {
+  const t = await pool.query("SELECT to_regclass('items') AS i, to_regclass('sales') AS s");
+  assert.equal(t.rows[0].i, null); assert.equal(t.rows[0].s, null);
+  const l = await pool.query('SELECT name FROM locations ORDER BY id');
+  assert.deepEqual(l.rows.map((x) => x.name), ['M-Tech Main Branch', 'Mujahid Comms', 'M-Tech Al-Madina Plaza', 'M-Tech Dansuleka', 'M-Tech Store']);
+  const r = await call(null, 'POST', '/auth/login', { username: 'muhammad', password: 'changeme123' });
+  assert.equal(r.status, 200); tokens.owner = r.token;
+  ids.main = 1; ids.mjc = 2; ids.amp = 3;
+  const s = await ok('owner', 'GET', '/settings');
+  assert.equal(s.settings.business.address, '');
+});
+
+test('staff: create manager and cashier; cashier is locked to own branch', async () => {
+  await ok('owner', 'POST', '/users', { name: 'Aisha', username: 'aisha', password: 'secret1', role: 'manager', locationId: ids.main });
+  const c = await ok('owner', 'POST', '/users', { name: 'Sani', username: 'sani', password: 'secret1', role: 'cashier', locationId: ids.main, commissionRate: 2 });
+  ids.cashier = c.user.id;
+  tokens.manager = (await call(null, 'POST', '/auth/login', { username: 'aisha', password: 'secret1' })).token;
+  tokens.cashier = (await call(null, 'POST', '/auth/login', { username: 'SANI', password: 'secret1' })).token;
+  assert.equal((await call('cashier', 'POST', '/users', { name: 'x', username: 'x', password: 'xxxxxx', role: 'owner' })).status, 403);
+  assert.equal((await call('cashier', 'POST', '/products', { name: 'x' })).status, 403);
+  assert.equal((await call('cashier', 'GET', '/stock-takes')).status, 403);
+});
+
+test('products: create with opening stock, barcode lookup, cashier cannot see cost', async () => {
+  const a = await ok('manager', 'POST', '/products', { clientId: 'p-a', name: 'iPhone 11 Screen', category: 'Screens', brand: 'Apple', barcode: '111', costPrice: 10000, retailPrice: 15000, wholesalePrice: 13000, qty: 10, reorderPoint: 3 });
+  const b = await ok('manager', 'POST', '/products', { clientId: 'p-b', name: 'Type-C Cable', category: 'Cables', costPrice: 500, retailPrice: 1000, qty: 50 });
+  const svc = await ok('manager', 'POST', '/products', { name: 'Screen fixing labour', category: 'Services', retailPrice: 2000, trackStock: false });
+  ids.a = a.product.id; ids.b = b.product.id; ids.svc = svc.product.id;
+  // same clientId again = no duplicate
+  const again = await ok('manager', 'POST', '/products', { clientId: 'p-a', name: 'iPhone 11 Screen', qty: 10 });
+  assert.equal(again.product.id, ids.a);
+  const list = await ok('cashier', 'GET', '/products');
+  const pa = list.products.find((p) => p.id === ids.a);
+  assert.equal(pa.qty, 10); assert.equal(pa.cost_price, undefined);
+  const lk = await ok('cashier', 'GET', '/products/lookup?code=111');
+  assert.equal(lk.product.id, ids.a);
+});
+
+test('sale: split cash + transfer with change, stock goes down', async () => {
+  const r = await ok('cashier', 'POST', '/sales', {
+    clientId: 's1', lines: [{ productId: ids.a, qty: 2, unitPrice: 15000 }, { productId: ids.svc, qty: 1, unitPrice: 2000 }],
+    payments: [{ method: 'transfer', amount: 20000 }, { method: 'cash', amount: 15000 }],
+  });
+  assert.equal(n(r.sale.total), 32000);
+  assert.equal(n(r.sale.change_given), 3000);
+  assert.equal(n(r.sale.balance_due), 0);
+  assert.equal(r.sale.payments.find((p) => p.method === 'cash').amount, '12000.00');
+  const dup = await ok('cashier', 'POST', '/sales', { clientId: 's1', lines: [{ productId: ids.a, qty: 2, unitPrice: 15000 }] });
+  assert.equal(dup.duplicate, true);
+  const p = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a);
+  assert.equal(p.qty, 8);
+  ids.s1 = r.sale.id;
+});
+
+test('credit sale needs a customer; balances, invoices and outstanding view', async () => {
+  const no = await call('cashier', 'POST', '/sales', { clientId: 's2x', lines: [{ productId: ids.b, qty: 1, unitPrice: 1000 }], payments: [] });
+  assert.equal(no.status, 400);
+  const c = await ok('cashier', 'POST', '/customers', { clientId: 'c1', name: 'Musa Phones', phone: '0803', type: 'wholesale' });
+  ids.c1 = c.customer.id;
+  // invoice 1: 3 screens wholesale, pays 9,000 now
+  await ok('cashier', 'POST', '/sales', { clientId: 's2', customerClientId: 'c1', priceLevel: 'wholesale',
+    lines: [{ productId: ids.a, qty: 3, unitPrice: 13000 }], payments: [{ method: 'cash', amount: 9000 }], timestamp: '2026-10-01T10:00:00Z' });
+  // invoice 2: 10 cables, nothing paid
+  await ok('cashier', 'POST', '/sales', { clientId: 's3', customerId: ids.c1, lines: [{ productId: ids.b, qty: 10, unitPrice: 1000 }], payments: [] });
+  let cust = await ok('cashier', 'GET', `/customers/${ids.c1}`);
+  assert.equal(n(cust.customer.balance), 30000 + 10000);
+  const out = await ok('cashier', 'GET', `/customers/${ids.c1}/outstanding`);
+  assert.equal(out.invoices.length, 2);
+  assert.equal(out.totalOutstanding, 40000);
+  assert.equal(out.invoices[0].lines[0].name, 'iPhone 11 Screen');
+  assert.ok(out.invoices[0].age_days > 30);
+  // pays 35,000: clears the old invoice (30k) first, 5k off the newer
+  await ok('cashier', 'POST', `/customers/${ids.c1}/payments`, { clientId: 'pay1', amount: 35000, method: 'transfer' });
+  await ok('cashier', 'POST', `/customers/${ids.c1}/payments`, { clientId: 'pay1', amount: 35000, method: 'transfer' }); // replay = no double
+  const out2 = await ok('cashier', 'GET', `/customers/${ids.c1}/outstanding`);
+  assert.equal(out2.invoices.length, 1);
+  assert.equal(out2.totalOutstanding, 5000);
+  cust = await ok('cashier', 'GET', `/customers/${ids.c1}`);
+  assert.equal(n(cust.customer.balance), 5000);
+  assert.deepEqual(cust.statement.map((e) => e.type), ['credit_sale', 'credit_sale', 'payment']);
+  assert.equal(n(cust.statement.at(-1).balance_after), 5000);
+  // pay a chosen invoice
+  const inv = out2.invoices[0].id;
+  await ok('cashier', 'POST', `/customers/${ids.c1}/payments`, { amount: 5000, method: 'cash', saleIds: [inv] });
+  assert.equal((await ok('cashier', 'GET', `/customers/${ids.c1}/outstanding`)).invoices.length, 0);
+});
+
+test('returns: cashier blocked, manager refunds and restocks', async () => {
+  const s = await ok('manager', 'GET', `/sales/${ids.s1}`);
+  const line = s.sale.lines.find((l) => l.product_id === ids.a);
+  assert.equal((await call('cashier', 'POST', `/sales/${ids.s1}/returns`, { lines: [{ saleLineId: line.id, qty: 1 }], refundMethod: 'cash' })).status, 403);
+  const before = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).qty;
+  const r = await ok('manager', 'POST', `/sales/${ids.s1}/returns`, { clientId: 'ret1', lines: [{ saleLineId: line.id, qty: 1 }], refundMethod: 'cash', reason: 'faulty' });
+  assert.equal(r.amount, 15000);
+  const after = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).qty;
+  assert.equal(after, before + 1);
+  assert.equal((await call('manager', 'POST', `/sales/${ids.s1}/returns`, { lines: [{ saleLineId: line.id, qty: 2 }], refundMethod: 'cash' })).status, 400);
+});
+
+test('void: manager cancels a sale, stock and money go back', async () => {
+  const s = await ok('cashier', 'POST', '/sales', { clientId: 's4', lines: [{ productId: ids.b, qty: 5, unitPrice: 1000 }], payments: [{ method: 'pos', amount: 5000 }] });
+  assert.equal((await call('cashier', 'POST', `/sales/${s.sale.id}/void`, { reason: 'x' })).status, 403);
+  assert.equal((await call('manager', 'POST', `/sales/${s.sale.id}/void`, {})).status, 400);
+  const v = await ok('manager', 'POST', `/sales/${s.sale.id}/void`, { reason: 'Wrong item rung' });
+  assert.equal(v.sale.status, 'voided');
+  assert.equal(v.sale.payments.find((p) => p.kind === 'refund').amount, '-5000.00');
+  const qty = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.b).qty;
+  assert.equal(qty, 50 - 10);
+});
+
+test('layaway: items held, deposits, completes when paid', async () => {
+  const c = await ok('cashier', 'POST', '/customers', { name: 'Hauwa' });
+  const s = await ok('cashier', 'POST', '/sales', { clientId: 'lay1', layaway: true, customerId: c.customer.id, lines: [{ productId: ids.a, qty: 1, unitPrice: 15000 }], payments: [{ method: 'cash', amount: 5000 }] });
+  assert.equal(s.sale.status, 'layaway');
+  assert.equal(n((await ok('cashier', 'GET', `/customers/${c.customer.id}`)).customer.balance), 0);
+  const p = await ok('cashier', 'POST', `/sales/${s.sale.id}/pay`, { amount: 10000, method: 'transfer' });
+  assert.equal(p.sale.status, 'completed');
+});
+
+test('till: open, sell, expense, close shows expected cash and difference', async () => {
+  await ok('cashier', 'POST', '/till/open', { openingFloat: 10000 });
+  await ok('cashier', 'POST', '/sales', { clientId: 't1', lines: [{ productId: ids.b, qty: 2, unitPrice: 1000 }], payments: [{ method: 'cash', amount: 5000 }] });
+  await ok('cashier', 'POST', '/sales', { clientId: 't2', lines: [{ productId: ids.b, qty: 1, unitPrice: 1000 }], payments: [{ method: 'transfer', amount: 1000 }] });
+  await ok('cashier', 'POST', '/expenses', { amount: 500, category: 'Transport', method: 'cash' });
+  const cur = await ok('cashier', 'GET', '/till/current');
+  assert.equal(cur.expectedCash, 10000 + 2000 - 500);
+  const closed = await ok('cashier', 'POST', '/till/close', { countedCash: 11000 });
+  assert.equal(n(closed.session.difference), -500);
+  assert.equal(closed.moneyIn.transfer, 1000);
+});
+
+test('purchase order: partial then full receive, average cost updates', async () => {
+  const sup = await ok('manager', 'POST', '/suppliers', { name: 'Lagos Parts Ltd', phone: '0809' });
+  const po = await ok('manager', 'POST', '/purchase-orders', { supplierId: sup.supplier.id, lines: [{ productId: ids.a, qty: 10, unitCost: 12000 }] });
+  const lineId = po.purchaseOrder.lines[0].id;
+  const qtyBefore = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).qty;
+  let r = await ok('manager', 'POST', `/purchase-orders/${po.purchaseOrder.id}/receive`, { lines: [{ lineId, qty: 4 }] });
+  assert.equal(r.purchaseOrder.status, 'partial');
+  r = await ok('manager', 'POST', `/purchase-orders/${po.purchaseOrder.id}/receive`, { lines: [{ lineId, qty: 6 }] });
+  assert.equal(r.purchaseOrder.status, 'received');
+  const p = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a);
+  assert.equal(p.qty, qtyBefore + 10);
+  assert.ok(n(p.cost_price) > 10000 && n(p.cost_price) < 12000, 'average cost between old and new');
+});
+
+test('transfer: send to another branch, receive there', async () => {
+  const t = await ok('manager', 'POST', '/transfers', { toLocationId: ids.mjc, lines: [{ productId: ids.b, qty: 7 }] });
+  const mainQty = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.b).qty;
+  assert.equal((await call('manager', 'POST', `/transfers/${t.transfer.id}/receive`)).status, 403); // manager is at the sending branch
+  await ok('owner', 'POST', `/transfers/${t.transfer.id}/receive`);
+  const mjc = (await ok('owner', 'GET', `/products?locationId=${ids.mjc}`)).products.find((x) => x.id === ids.b);
+  assert.equal(mjc.qty, 7);
+  assert.equal(mainQty, 40 - 3 - 7);
+});
+
+test('stock take: count, gaps, apply corrects stock; sales during count are kept', async () => {
+  const st = await ok('manager', 'POST', '/stock-takes', { title: 'November count' });
+  const id = st.stockTake.id;
+  const sysA = st.stockTake.lines.find((l) => l.product_id === ids.a).expected;
+  // scan 3 screens one by one by barcode, then fix by typing
+  for (let i = 0; i < 3; i++) await ok('manager', 'PUT', `/stock-takes/${id}/count`, { lines: [{ barcode: '111', qty: 1, mode: 'add' }] });
+  await ok('manager', 'PUT', `/stock-takes/${id}/count`, { lines: [{ productId: ids.a, qty: sysA - 2, mode: 'set' }] }); // 2 missing
+  // a sale happens after counting — must not be undone by applying
+  await ok('cashier', 'POST', '/sales', { clientId: 'during', lines: [{ productId: ids.a, qty: 1, unitPrice: 15000 }], payments: [{ method: 'cash', amount: 15000 }] });
+  const view = await ok('manager', 'GET', `/stock-takes/${id}`);
+  assert.equal(view.stockTake.summary.short, 1);
+  assert.equal(view.stockTake.summary.shortQty, -2);
+  assert.ok(view.stockTake.summary.shortValue < 0);
+  assert.equal(view.stockTake.summary.notCounted, 1); // the cable (service not tracked)
+  const ap = await ok('manager', 'POST', `/stock-takes/${id}/apply`, {});
+  assert.equal(ap.changed, 1);
+  const qty = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).qty;
+  assert.equal(qty, sysA - 2 - 1);
+  const hist = await ok('manager', 'GET', `/products/${ids.a}/history`);
+  assert.equal(hist.movements[0].reason, 'count');
+  assert.equal((await call('manager', 'PUT', `/stock-takes/${id}/count`, { lines: [{ productId: ids.a, qty: 1 }] })).status, 400);
+});
+
+test('reports: summary, profit hidden from cashier, debtors, stock value', async () => {
+  const m = await ok('manager', 'GET', '/reports/summary');
+  assert.ok(m.totals.salesCount >= 6);
+  assert.ok(m.totals.grossProfit > 0);
+  assert.ok(m.topProducts.length > 0);
+  assert.ok(m.staff.find((s) => s.name === 'Sani').commission > 0);
+  const c = await ok('cashier', 'GET', '/reports/summary');
+  assert.equal(c.totals.grossProfit, undefined);
+  assert.equal(c.staff, undefined);
+  const d = await ok('owner', 'GET', '/reports/debtors');
+  assert.equal(d.total, 0);
+  const sv = await ok('owner', 'GET', '/reports/stock');
+  assert.equal(sv.branches.length, 5);
+  await ok('manager', 'GET', '/reorder-suggestions');
+  await ok('manager', 'GET', '/reports/slow-movers');
+});
+
+test('import: matches by barcode/name, creates new, sets qty', async () => {
+  const r = await ok('manager', 'POST', '/products/import', { rows: [
+    { name: 'iPhone 11 Screen', barcode: '111', qty: 20, retailPrice: 16000 },
+    { name: 'Samsung A10 Battery', category: 'Batteries', costPrice: 2500, retailPrice: 4000, qty: 12 },
+    { name: '' },
+  ] });
+  assert.equal(r.updated, 1); assert.equal(r.created, 1); assert.equal(r.errors.length, 1);
+  const p = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a);
+  assert.equal(p.qty, 20); assert.equal(n(p.retail_price), 16000);
+});
+
+test('sync pull: full and incremental', async () => {
+  const full = await ok('cashier', 'GET', '/sync/pull');
+  assert.ok(full.products.length >= 4 && full.sales.length >= 5 && full.locations.length === 5);
+  assert.equal(full.products[0].cost_price, undefined);
+  const inc = await ok('cashier', 'GET', `/sync/pull?since=${encodeURIComponent(full.serverTime)}`);
+  assert.equal(inc.full, false);
+  const cutoff = new Date(full.serverTime).getTime() - 5000;
+  assert.ok(inc.sales.every((x) => new Date(x.updated_at).getTime() > cutoff));
+  await pool.query("UPDATE sales_v2 SET updated_at = now() - interval '1 hour'");
+  const later = await ok('cashier', 'GET', `/sync/pull?since=${encodeURIComponent(new Date().toISOString())}`);
+  assert.equal(later.sales.length, 0);
+});
+
+test('owner: change password, opening debt balance, AI off without key', async () => {
+  await ok('owner', 'POST', '/auth/change-password', { currentPassword: 'changeme123', newPassword: 'newpass99' });
+  assert.equal((await call(null, 'POST', '/auth/login', { username: 'muhammad', password: 'changeme123' })).status, 401);
+  const c = await ok('owner', 'POST', '/customers', { name: 'Old book debtor' });
+  const a = await ok('owner', 'POST', `/customers/${c.customer.id}/adjust`, { amount: 25000, note: 'Carried over from paper book' });
+  assert.equal(a.balance, 25000);
+  const st = await ok('cashier', 'GET', '/ai/status');
+  assert.equal(st.enabled, !!process.env.ANTHROPIC_API_KEY);
+  // turning off a staff account blocks their login
+  await ok('owner', 'PUT', `/users/${ids.cashier}`, { active: false });
+  assert.equal((await call(null, 'POST', '/auth/login', { username: 'sani', password: 'secret1' })).status, 403);
+});

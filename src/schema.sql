@@ -1,76 +1,366 @@
--- M-Tech POS — PostgreSQL schema
--- Multi-location (M-Tech, Mujahid Comms), multi-user (owner + staff) with role-based access.
+-- M-Tech POS v2 — PostgreSQL schema
+-- Safe to run on every start: everything is CREATE ... IF NOT EXISTS / ADD COLUMN IF NOT EXISTS.
+-- Money is NUMERIC(14,2) in Naira. Quantities are INTEGER.
 
+-- ---------- Branches ----------
 CREATE TABLE IF NOT EXISTS locations (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS code TEXT;
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS address TEXT DEFAULT '';
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT '';
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE locations ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+-- ---------- Staff ----------
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   username TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
-  -- location_id is NULL for owner (sees all locations). Required for staff.
+  role TEXT NOT NULL,
   location_id INTEGER REFERENCES locations(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+UPDATE users SET role = 'cashier' WHERE role = 'staff';
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner', 'manager', 'cashier'));
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(5,2) NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
-CREATE TABLE IF NOT EXISTS items (
+-- ---------- Suppliers ----------
+CREATE TABLE IF NOT EXISTS suppliers (
   id SERIAL PRIMARY KEY,
-  location_id INTEGER NOT NULL REFERENCES locations(id),
+  client_id TEXT UNIQUE,
   name TEXT NOT NULL,
-  category TEXT NOT NULL DEFAULT 'Uncategorized',
-  brand TEXT DEFAULT '',
-  compatibility TEXT DEFAULT '',
-  cost_price NUMERIC(12,2) NOT NULL DEFAULT 0,
-  sell_price NUMERIC(12,2) NOT NULL DEFAULT 0,
-  qty INTEGER NOT NULL DEFAULT 0,
-  low_stock_threshold INTEGER NOT NULL DEFAULT 3,
-  -- client_id lets offline-created records reconcile with the server without duplicate inserts
-  client_id TEXT,
+  contact_person TEXT DEFAULT '',
+  phone TEXT DEFAULT '',
+  email TEXT DEFAULT '',
+  address TEXT DEFAULT '',
+  notes TEXT DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  deleted_at TIMESTAMPTZ -- soft delete so sync doesn't lose history
+  deleted_at TIMESTAMPTZ
 );
-CREATE INDEX IF NOT EXISTS idx_items_location ON items(location_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_items_client_id ON items(location_id, client_id) WHERE client_id IS NOT NULL;
 
-CREATE TABLE IF NOT EXISTS sales (
+-- ---------- Products (one catalogue shared by every branch) ----------
+CREATE TABLE IF NOT EXISTS products (
   id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  name TEXT NOT NULL,
+  sku TEXT DEFAULT '',
+  barcode TEXT,
+  category TEXT NOT NULL DEFAULT 'Uncategorized',
+  brand TEXT DEFAULT '',
+  compatibility TEXT DEFAULT '',          -- e.g. "iPhone 11 / 11 Pro"
+  unit TEXT NOT NULL DEFAULT 'pcs',
+  cost_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  retail_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  wholesale_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  wholesale_min_qty INTEGER NOT NULL DEFAULT 0, -- 0 = wholesale price only for wholesale customers
+  track_stock BOOLEAN NOT NULL DEFAULT true,  -- false for services (e.g. screen fixing)
+  supplier_id INTEGER REFERENCES suppliers(id),
+  image_url TEXT DEFAULT '',
+  notes TEXT DEFAULT '',
+  active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_products_barcode ON products(barcode) WHERE barcode IS NOT NULL AND barcode <> '' AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_products_updated ON products(updated_at);
+
+-- Stock on hand per product per branch
+CREATE TABLE IF NOT EXISTS stock (
+  product_id INTEGER NOT NULL REFERENCES products(id),
   location_id INTEGER NOT NULL REFERENCES locations(id),
-  user_id INTEGER REFERENCES users(id),
-  customer_name TEXT DEFAULT '',
-  payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'transfer')),
-  total NUMERIC(12,2) NOT NULL DEFAULT 0,
-  client_id TEXT,
-  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  qty INTEGER NOT NULL DEFAULT 0,
+  reorder_point INTEGER NOT NULL DEFAULT 3,   -- warn when qty <= this
+  reorder_qty INTEGER NOT NULL DEFAULT 0,     -- suggested amount to buy (0 = top up to 2x reorder point)
+  shelf TEXT DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (product_id, location_id)
 );
-CREATE INDEX IF NOT EXISTS idx_sales_location ON sales(location_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sales_client_id ON sales(location_id, client_id) WHERE client_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_stock_updated ON stock(updated_at);
 
-CREATE TABLE IF NOT EXISTS sale_lines (
+-- Every change to stock, with the reason. Stock history and audits come from here.
+CREATE TABLE IF NOT EXISTS stock_movements (
   id SERIAL PRIMARY KEY,
-  sale_id INTEGER NOT NULL REFERENCES sales(id) ON DELETE CASCADE,
-  item_id INTEGER REFERENCES items(id),
-  name TEXT NOT NULL, -- snapshot of item name at time of sale
-  qty INTEGER NOT NULL,
-  price_each NUMERIC(12,2) NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_sale_lines_sale ON sale_lines(sale_id);
-
-CREATE TABLE IF NOT EXISTS stock_adjustments (
-  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
   location_id INTEGER NOT NULL REFERENCES locations(id),
-  item_id INTEGER NOT NULL REFERENCES items(id),
   qty_change INTEGER NOT NULL,
-  reason TEXT NOT NULL CHECK (reason IN ('sale', 'restock', 'correction', 'damage')),
-  ref_id INTEGER, -- e.g. sale id
+  qty_after INTEGER NOT NULL,
+  reason TEXT NOT NULL CHECK (reason IN ('opening','sale','void','return','receive','transfer_out','transfer_in','count','damage','correction','restock')),
+  unit_cost NUMERIC(14,2),
+  ref_type TEXT,
+  ref_id INTEGER,
+  note TEXT DEFAULT '',
   user_id INTEGER REFERENCES users(id),
   timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_stock_adj_item ON stock_adjustments(item_id);
-CREATE INDEX IF NOT EXISTS idx_stock_adj_location ON stock_adjustments(location_id);
+CREATE INDEX IF NOT EXISTS idx_mov_product ON stock_movements(product_id, location_id, timestamp);
+
+-- ---------- Customers ----------
+CREATE TABLE IF NOT EXISTS customers (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  name TEXT NOT NULL,
+  phone TEXT DEFAULT '',
+  email TEXT DEFAULT '',
+  address TEXT DEFAULT '',
+  business_name TEXT DEFAULT '',
+  type TEXT NOT NULL DEFAULT 'retail' CHECK (type IN ('retail','wholesale')),
+  credit_limit NUMERIC(14,2) NOT NULL DEFAULT 0,   -- 0 = no limit
+  discount_pct NUMERIC(5,2) NOT NULL DEFAULT 0,    -- automatic discount for this customer
+  balance NUMERIC(14,2) NOT NULL DEFAULT 0,        -- what they owe us (positive) or credit (negative)
+  loyalty_points INTEGER NOT NULL DEFAULT 0,
+  notes TEXT DEFAULT '',
+  location_id INTEGER REFERENCES locations(id),    -- branch that created them
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_customers_updated ON customers(updated_at);
+
+-- Every change to what a customer owes: + they owe more, - they owe less
+CREATE TABLE IF NOT EXISTS customer_ledger (
+  id SERIAL PRIMARY KEY,
+  customer_id INTEGER NOT NULL REFERENCES customers(id),
+  location_id INTEGER REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  type TEXT NOT NULL CHECK (type IN ('credit_sale','payment','return','void','adjustment')),
+  ref TEXT DEFAULT '',
+  amount NUMERIC(14,2) NOT NULL,
+  balance_after NUMERIC(14,2) NOT NULL,
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_customer ON customer_ledger(customer_id, timestamp);
+
+-- ---------- Sales ----------
+CREATE TABLE IF NOT EXISTS sales_v2 (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE NOT NULL,
+  receipt_no TEXT NOT NULL,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  customer_id INTEGER REFERENCES customers(id),
+  customer_name TEXT DEFAULT '',
+  customer_phone TEXT DEFAULT '',
+  price_level TEXT NOT NULL DEFAULT 'retail' CHECK (price_level IN ('retail','wholesale')),
+  status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed','voided','layaway')),
+  subtotal NUMERIC(14,2) NOT NULL DEFAULT 0,
+  discount_total NUMERIC(14,2) NOT NULL DEFAULT 0,
+  total NUMERIC(14,2) NOT NULL DEFAULT 0,
+  paid NUMERIC(14,2) NOT NULL DEFAULT 0,
+  balance_due NUMERIC(14,2) NOT NULL DEFAULT 0,     -- left on credit (debt)
+  change_given NUMERIC(14,2) NOT NULL DEFAULT 0,
+  cost_total NUMERIC(14,2) NOT NULL DEFAULT 0,
+  refunded_total NUMERIC(14,2) NOT NULL DEFAULT 0,
+  note TEXT DEFAULT '',
+  void_reason TEXT DEFAULT '',
+  voided_at TIMESTAMPTZ,
+  voided_by INTEGER REFERENCES users(id),
+  cash_session_id INTEGER,
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sales_loc_time ON sales_v2(location_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_sales_customer ON sales_v2(customer_id);
+CREATE INDEX IF NOT EXISTS idx_sales_updated ON sales_v2(updated_at);
+
+CREATE TABLE IF NOT EXISTS sale_lines_v2 (
+  id SERIAL PRIMARY KEY,
+  sale_id INTEGER NOT NULL REFERENCES sales_v2(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id),
+  name TEXT NOT NULL,
+  qty INTEGER NOT NULL,
+  unit_price NUMERIC(14,2) NOT NULL,
+  discount NUMERIC(14,2) NOT NULL DEFAULT 0,        -- total discount on this line
+  line_total NUMERIC(14,2) NOT NULL,
+  cost_price NUMERIC(14,2) NOT NULL DEFAULT 0,      -- snapshot, for profit
+  returned_qty INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sale_lines_sale ON sale_lines_v2(sale_id);
+CREATE INDEX IF NOT EXISTS idx_sale_lines_product ON sale_lines_v2(product_id);
+
+-- Money in and out: sale payments, debt repayments, refunds, layaway deposits
+CREATE TABLE IF NOT EXISTS payments (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  customer_id INTEGER REFERENCES customers(id),
+  sale_id INTEGER REFERENCES sales_v2(id),
+  kind TEXT NOT NULL CHECK (kind IN ('sale','debt','refund','deposit')),
+  method TEXT NOT NULL CHECK (method IN ('cash','transfer','pos','other')),
+  amount NUMERIC(14,2) NOT NULL,                    -- negative for refunds
+  reference TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  cash_session_id INTEGER,
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_payments_loc_time ON payments(location_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_payments_customer ON payments(customer_id);
+
+-- ---------- Returns ----------
+CREATE TABLE IF NOT EXISTS returns (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  return_no TEXT NOT NULL,
+  sale_id INTEGER NOT NULL REFERENCES sales_v2(id),
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  customer_id INTEGER REFERENCES customers(id),
+  amount NUMERIC(14,2) NOT NULL DEFAULT 0,
+  refund_method TEXT NOT NULL CHECK (refund_method IN ('cash','transfer','pos','account')),
+  restock BOOLEAN NOT NULL DEFAULT true,
+  reason TEXT DEFAULT '',
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS return_lines (
+  id SERIAL PRIMARY KEY,
+  return_id INTEGER NOT NULL REFERENCES returns(id) ON DELETE CASCADE,
+  sale_line_id INTEGER NOT NULL REFERENCES sale_lines_v2(id),
+  product_id INTEGER REFERENCES products(id),
+  qty INTEGER NOT NULL,
+  amount NUMERIC(14,2) NOT NULL
+);
+
+-- ---------- Purchasing ----------
+CREATE TABLE IF NOT EXISTS purchase_orders (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  po_no TEXT NOT NULL,
+  supplier_id INTEGER REFERENCES suppliers(id),
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'ordered' CHECK (status IN ('draft','ordered','partial','received','cancelled')),
+  expected_date DATE,
+  note TEXT DEFAULT '',
+  total_cost NUMERIC(14,2) NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS po_lines (
+  id SERIAL PRIMARY KEY,
+  po_id INTEGER NOT NULL REFERENCES purchase_orders(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  name TEXT NOT NULL,
+  qty_ordered INTEGER NOT NULL,
+  qty_received INTEGER NOT NULL DEFAULT 0,
+  unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0
+);
+
+-- ---------- Transfers between branches ----------
+CREATE TABLE IF NOT EXISTS transfers (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  transfer_no TEXT NOT NULL,
+  from_location_id INTEGER NOT NULL REFERENCES locations(id),
+  to_location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  received_by INTEGER REFERENCES users(id),
+  status TEXT NOT NULL DEFAULT 'sent' CHECK (status IN ('sent','received','cancelled')),
+  note TEXT DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  received_at TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS transfer_lines (
+  id SERIAL PRIMARY KEY,
+  transfer_id INTEGER NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  name TEXT NOT NULL,
+  qty INTEGER NOT NULL
+);
+
+-- ---------- Stock take (physical count vs. what the system says) ----------
+CREATE TABLE IF NOT EXISTS stock_takes (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  take_no TEXT NOT NULL,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  title TEXT NOT NULL DEFAULT 'Stock take',
+  scope_category TEXT,                       -- NULL = every product
+  status TEXT NOT NULL DEFAULT 'counting' CHECK (status IN ('counting','applied','cancelled')),
+  started_by INTEGER REFERENCES users(id),
+  started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  applied_by INTEGER REFERENCES users(id),
+  applied_at TIMESTAMPTZ,
+  note TEXT DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS stock_take_lines (
+  id SERIAL PRIMARY KEY,
+  stock_take_id INTEGER NOT NULL REFERENCES stock_takes(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  expected_qty INTEGER,                      -- system qty, fixed when the take is applied
+  counted_qty INTEGER,                       -- NULL = not counted yet
+  unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0,
+  counted_by INTEGER REFERENCES users(id),
+  counted_at TIMESTAMPTZ,
+  note TEXT DEFAULT '',
+  UNIQUE (stock_take_id, product_id)
+);
+
+-- ---------- Till / end of day ----------
+CREATE TABLE IF NOT EXISTS cash_sessions (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  opened_by INTEGER REFERENCES users(id),
+  opened_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  opening_float NUMERIC(14,2) NOT NULL DEFAULT 0,
+  closed_by INTEGER REFERENCES users(id),
+  closed_at TIMESTAMPTZ,
+  expected_cash NUMERIC(14,2),
+  counted_cash NUMERIC(14,2),
+  difference NUMERIC(14,2),
+  note TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','closed'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_session ON cash_sessions(location_id) WHERE status = 'open';
+
+-- ---------- Expenses (for real profit) ----------
+CREATE TABLE IF NOT EXISTS expenses (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  category TEXT NOT NULL DEFAULT 'General',
+  amount NUMERIC(14,2) NOT NULL,
+  method TEXT NOT NULL DEFAULT 'cash' CHECK (method IN ('cash','transfer','pos','other')),
+  note TEXT DEFAULT '',
+  cash_session_id INTEGER,
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ
+);
+
+-- ---------- Settings ----------
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ---------- Who did what ----------
+CREATE TABLE IF NOT EXISTS audit_log (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id),
+  location_id INTEGER,
+  action TEXT NOT NULL,
+  entity TEXT,
+  entity_id INTEGER,
+  detail JSONB,
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(timestamp);

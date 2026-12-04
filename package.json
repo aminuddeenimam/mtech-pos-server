@@ -1,11 +1,12 @@
 {
   "name": "mtech-pos-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "M-Tech POS backend - multi-location, multi-user sync server",
   "main": "src/server.js",
   "scripts": {
     "start": "node src/server.js",
-    "setup": "node src/setup.js"
+    "setup": "node src/setup.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [],
   "author": "",

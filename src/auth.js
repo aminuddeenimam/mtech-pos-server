@@ -7,11 +7,7 @@ if (!JWT_SECRET) {
 
 function signToken(user) {
   return jwt.sign(
-    {
-      userId: user.id,
-      role: user.role,
-      locationId: user.location_id, // null for owner
-    },
+    { userId: user.id, role: user.role, locationId: user.location_id, name: user.name },
     JWT_SECRET,
     { expiresIn: '90d' } // long-lived: shop staff shouldn't have to re-login constantly
   );
@@ -20,26 +16,15 @@ function signToken(user) {
 function authMiddleware(req, res, next) {
   const header = req.headers.authorization || '';
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
-  if (!token) return res.status(401).json({ error: 'Missing auth token' });
-
+  if (!token) return res.status(401).json({ error: 'Please sign in' });
   try {
     const payload = jwt.verify(token, JWT_SECRET);
-    req.user = payload; // { userId, role, locationId }
+    if (payload.role === 'staff') payload.role = 'cashier'; // tokens issued before v2
+    req.user = payload; // { userId, role, locationId, name }
     next();
   } catch (err) {
-    return res.status(401).json({ error: 'Invalid or expired token' });
+    return res.status(401).json({ error: 'Your sign-in has expired, please sign in again' });
   }
 }
 
-// Resolves which location_id a request should operate on.
-// Owner (locationId null) must specify ?locationId= or body.locationId.
-// Staff are locked to their own location regardless of what they pass.
-function resolveLocationId(req) {
-  if (req.user.role === 'owner') {
-    const requested = req.query.locationId || req.body.locationId;
-    return requested ? Number(requested) : null;
-  }
-  return req.user.locationId;
-}
-
-module.exports = { signToken, authMiddleware, resolveLocationId, JWT_SECRET };
+module.exports = { signToken, authMiddleware, JWT_SECRET };
