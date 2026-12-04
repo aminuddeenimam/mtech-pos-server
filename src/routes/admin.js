@@ -134,6 +134,22 @@ r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
   return { ok: true };
 }));
 
+// ---------- Full backup (owner) ----------
+// Everything in one JSON file, so the business never depends on a single database again.
+const BACKUP_TABLES = ['locations', 'users', 'settings', 'suppliers', 'products', 'stock', 'customers', 'customer_ledger',
+  'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines',
+  'stock_takes', 'stock_take_lines', 'cash_sessions', 'expenses', 'stock_movements'];
+r.get('/backup', requireRole('owner'), wrap(async (req) => {
+  const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
+  for (const t of BACKUP_TABLES) {
+    const { rows } = await pool.query(`SELECT * FROM ${t}`);
+    out.tables[t] = t === 'users' ? rows.map(({ password_hash, ...u }) => u) : rows; // eslint-disable-line no-unused-vars
+  }
+  out.counts = Object.fromEntries(Object.entries(out.tables).map(([k, v]) => [k, v.length]));
+  await audit(pool, req, 'backup', null, null, out.counts);
+  return out;
+}));
+
 // ---------- Activity log ----------
 r.get('/audit', requireRole('manager'), wrap(async (req) => {
   const params = [];

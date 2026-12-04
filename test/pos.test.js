@@ -292,3 +292,10 @@ test('mark-up: selling above/below owner price, staff share', async () => {
   assert.equal(r.belowOwnerPrice[0].name, 'Markup test item');
   assert.equal((await call('cashier2', 'GET', '/reports/markup')).status, 403);
 });
+
+test('backup: owner only, all tables, no password hashes', async () => {
+  assert.equal((await call('manager', 'GET', '/backup')).status, 403);
+  const b = await ok('owner', 'GET', '/backup');
+  assert.ok(b.counts.products >= 4 && b.counts.sales_v2 >= 5 && b.counts.customer_ledger >= 1);
+  assert.ok(b.tables.users.every((u) => u.password_hash === undefined));
+});
