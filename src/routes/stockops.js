@@ -4,7 +4,8 @@ const { pool, tx, wrap, bad, notFound, forbidden, requireRole, branchOf, money, 
 const { resolveId, updateAverageCost } = require('./catalog');
 
 const r = express.Router();
-r.use(requireRole('manager'));
+// Purchasing and starting/applying stock takes: managers. Transfers and counting: every branch's staff.
+const M = requireRole('manager');
 
 const mine = (req, locationId) => req.user.role === 'owner' || req.user.locationId === locationId;
 
@@ -20,7 +21,7 @@ async function loadPO(db, id) {
   return { ...rows[0], lines: lines.rows };
 }
 
-r.get('/purchase-orders', wrap(async (req) => {
+r.get('/purchase-orders', M, wrap(async (req) => {
   const loc = branchOf(req, { required: false });
   const { rows } = await pool.query(
     `SELECT po.*, s.name AS supplier_name, l.name AS location_name,
@@ -31,14 +32,14 @@ r.get('/purchase-orders', wrap(async (req) => {
   return { purchaseOrders: rows };
 }));
 
-r.get('/purchase-orders/:id', wrap(async (req) => {
+r.get('/purchase-orders/:id', M, wrap(async (req) => {
   const po = await loadPO(pool, req.params.id);
   if (!po || !mine(req, po.location_id)) throw notFound('Purchase order not found');
   return { purchaseOrder: po };
 }));
 
 // body: { clientId, supplierId, locationId, lines: [{ productId, qty, unitCost }], status: draft|ordered, expectedDate, note }
-r.post('/purchase-orders', wrap(async (req) => {
+r.post('/purchase-orders', M, wrap(async (req) => {
   const loc = branchOf(req);
   const b = req.body || {};
   if (!Array.isArray(b.lines) || !b.lines.length) throw bad('Add at least one item');
@@ -68,7 +69,7 @@ r.post('/purchase-orders', wrap(async (req) => {
   });
 }));
 
-r.put('/purchase-orders/:id/status', wrap(async (req) => {
+r.put('/purchase-orders/:id/status', M, wrap(async (req) => {
   const status = (req.body || {}).status;
   if (!['draft', 'ordered', 'cancelled'].includes(status)) throw bad('Status must be draft, ordered or cancelled');
   const po = await loadPO(pool, req.params.id);
@@ -79,7 +80,7 @@ r.put('/purchase-orders/:id/status', wrap(async (req) => {
 }));
 
 // Receive goods (all or part). body: { lines: [{ lineId, qty, unitCost }] }
-r.post('/purchase-orders/:id/receive', wrap(async (req) => {
+r.post('/purchase-orders/:id/receive', M, wrap(async (req) => {
   return tx(async (db) => {
     const po = await loadPO(db, req.params.id);
     if (!po || !mine(req, po.location_id)) throw notFound('Purchase order not found');
@@ -106,7 +107,7 @@ r.post('/purchase-orders/:id/receive', wrap(async (req) => {
 }));
 
 // What to buy: items at/below their reorder point, grouped by supplier (QuickBooks-style)
-r.get('/reorder-suggestions', wrap(async (req) => {
+r.get('/reorder-suggestions', M, wrap(async (req) => {
   const loc = branchOf(req);
   const { rows } = await pool.query(
     `SELECT p.id AS product_id, p.name, p.brand, p.category, p.cost_price, p.supplier_id, sp.name AS supplier_name,
@@ -136,7 +137,8 @@ async function loadTransfer(db, id) {
 r.get('/transfers', wrap(async (req) => {
   const loc = branchOf(req, { required: false });
   const { rows } = await pool.query(
-    `SELECT t.*, f.name AS from_name, d.name AS to_name, (SELECT COALESCE(SUM(qty),0)::int FROM transfer_lines WHERE transfer_id = t.id) AS item_count
+    `SELECT t.*, f.name AS from_name, d.name AS to_name, (SELECT COALESCE(SUM(qty),0)::int FROM transfer_lines WHERE transfer_id = t.id) AS item_count,
+       (SELECT COALESCE(SUM(qty * COALESCE(unit_price,0)),0) FROM transfer_lines WHERE transfer_id = t.id) AS total_value
      FROM transfers t JOIN locations f ON f.id = t.from_location_id JOIN locations d ON d.id = t.to_location_id
      WHERE ($1::int IS NULL OR t.from_location_id = $1 OR t.to_location_id = $1) ORDER BY t.created_at DESC LIMIT 300`, [loc]
   );
@@ -162,15 +164,16 @@ r.post('/transfers', wrap(async (req) => {
       if (dup.rows[0]) return { transfer: await loadTransfer(db, dup.rows[0].id) };
     }
     const { rows: [t] } = await db.query(
-      'INSERT INTO transfers (client_id, transfer_no, from_location_id, to_location_id, user_id, note) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
-      [b.clientId || null, docNo('TR', b.clientId), from, to, req.user.userId, b.note || '']
+      'INSERT INTO transfers (client_id, transfer_no, from_location_id, to_location_id, user_id, note, price_mode) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
+      [b.clientId || null, docNo('TR', b.clientId), from, to, req.user.userId, b.note || '', b.priceMode === 'selling' ? 'selling' : 'owner']
     );
     for (const l of b.lines) {
       const productId = await resolveId(db, 'products', l.productId, l.productClientId);
-      const p = productId && (await db.query('SELECT name FROM products WHERE id = $1', [productId])).rows[0];
+      const p = productId && (await db.query('SELECT name, retail_price FROM products WHERE id = $1', [productId])).rows[0];
       const qty = int(l.qty);
       if (!p || qty <= 0) continue;
-      await db.query('INSERT INTO transfer_lines (transfer_id, product_id, name, qty) VALUES ($1,$2,$3,$4)', [t.id, productId, p.name, qty]);
+      const price = l.unitPrice != null && l.unitPrice !== '' ? money(l.unitPrice) : Number(p.retail_price);
+      await db.query('INSERT INTO transfer_lines (transfer_id, product_id, name, qty, unit_price) VALUES ($1,$2,$3,$4,$5)', [t.id, productId, p.name, qty, price]);
       await moveStock(db, { productId, locationId: from, change: -qty, reason: 'transfer_out', refType: 'transfer', refId: t.id, userId: req.user.userId });
     }
     await audit(db, req, 'send', 'transfer', t.id, { to });
@@ -267,7 +270,7 @@ r.get('/stock-takes/:id', wrap(async (req) => {
 }));
 
 // Start a count. body: { clientId, locationId, title, category (optional) }
-r.post('/stock-takes', wrap(async (req) => {
+r.post('/stock-takes', M, wrap(async (req) => {
   const loc = branchOf(req);
   const b = req.body || {};
   return tx(async (db) => {
@@ -326,7 +329,7 @@ r.put('/stock-takes/:id/count', wrap(async (req) => {
 }));
 
 // Apply: correct the stock to what was counted. body: { zeroUncounted: false }
-r.post('/stock-takes/:id/apply', wrap(async (req) => {
+r.post('/stock-takes/:id/apply', M, wrap(async (req) => {
   return tx(async (db) => {
     const t = await loadTake(db, req.params.id);
     if (!t || !mine(req, t.location_id)) throw notFound('Stock take not found');
@@ -351,7 +354,7 @@ r.post('/stock-takes/:id/apply', wrap(async (req) => {
   });
 }));
 
-r.post('/stock-takes/:id/cancel', wrap(async (req) => {
+r.post('/stock-takes/:id/cancel', M, wrap(async (req) => {
   const { rows } = await pool.query("UPDATE stock_takes SET status = 'cancelled', updated_at = now() WHERE id = $1 AND status = 'counting' RETURNING id", [req.params.id]);
   if (!rows[0]) throw bad('Only an open stock take can be cancelled');
   return { ok: true };

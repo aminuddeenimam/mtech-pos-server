@@ -283,6 +283,9 @@ CREATE TABLE IF NOT EXISTS transfer_lines (
   qty INTEGER NOT NULL
 );
 
+ALTER TABLE transfer_lines ADD COLUMN IF NOT EXISTS unit_price NUMERIC(14,2);
+ALTER TABLE transfers ADD COLUMN IF NOT EXISTS price_mode TEXT NOT NULL DEFAULT 'owner';
+
 -- ---------- Stock take (physical count vs. what the system says) ----------
 CREATE TABLE IF NOT EXISTS stock_takes (
   id SERIAL PRIMARY KEY,
@@ -346,6 +349,21 @@ CREATE TABLE IF NOT EXISTS expenses (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   deleted_at TIMESTAMPTZ
 );
+
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'expense';
+ALTER TABLE expenses DROP CONSTRAINT IF EXISTS expenses_kind_check;
+ALTER TABLE expenses ADD CONSTRAINT expenses_kind_check CHECK (kind IN ('expense','boss','remittance'));
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS reference TEXT DEFAULT '';
+-- Photos (proof of payment to the boss, receipts). Kept apart so lists stay light.
+CREATE TABLE IF NOT EXISTS attachments (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id),
+  mime TEXT NOT NULL,
+  data TEXT NOT NULL,           -- data URL (compressed JPEG from the app)
+  bytes INTEGER NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE expenses ADD COLUMN IF NOT EXISTS attachment_id INTEGER REFERENCES attachments(id);
 
 -- ---------- Settings ----------
 CREATE TABLE IF NOT EXISTS settings (

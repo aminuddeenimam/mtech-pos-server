@@ -33,7 +33,7 @@ const DEFAULT_SETTINGS = {
     cashierMaxDiscountPct: 10,       // cashiers can't give more than this without a manager
     allowNegativeStock: true,        // offline sales may oversell; it is flagged in reports
     loyaltyPointsPer1000: 1,         // 1 point per ₦1,000 spent (0 = off)
-    markupStaffSharePct: 0,          // share of mark-up (selling above the owner's price) earned by the staff member
+    markupCeoSharePct: 0,            // the CEO's percentage of each branch's mark-up (selling above the owner's price)
   },
 };
 

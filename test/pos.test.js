@@ -61,7 +61,7 @@ test('staff: create manager and cashier; cashier is locked to own branch', async
   tokens.cashier = (await call(null, 'POST', '/auth/login', { username: 'SANI', password: 'secret1' })).token;
   assert.equal((await call('cashier', 'POST', '/users', { name: 'x', username: 'x', password: 'xxxxxx', role: 'owner' })).status, 403);
   assert.equal((await call('cashier', 'POST', '/products', { name: 'x' })).status, 403);
-  assert.equal((await call('cashier', 'GET', '/stock-takes')).status, 403);
+  assert.equal((await call('cashier', 'POST', '/stock-takes', {})).status, 403);
 });
 
 test('products: create with opening stock, barcode lookup, cashier cannot see cost', async () => {
@@ -275,7 +275,7 @@ test('owner: change password, opening debt balance, AI off without key', async (
 
 test('mark-up: selling above/below owner price, staff share', async () => {
   tokens.cashier2 = (await ok('owner', 'POST', '/users', { name: 'Bello', username: 'bello', password: 'secret1', role: 'cashier', locationId: 1 }), (await call(null, 'POST', '/auth/login', { username: 'bello', password: 'secret1' })).token);
-  await ok('owner', 'PUT', '/settings/sales', { value: { cashierMaxDiscountPct: 10, markupStaffSharePct: 50, loyaltyPointsPer1000: 0 } });
+  await ok('owner', 'PUT', '/settings/sales', { value: { cashierMaxDiscountPct: 10, markupCeoSharePct: 50, loyaltyPointsPer1000: 0 } });
   await ok('manager', 'POST', '/products', { clientId: 'mk', name: 'Markup test item', costPrice: 1000, retailPrice: 2000, wholesalePrice: 1500, qty: 20 });
   const pid = (await ok('manager', 'GET', '/products')).products.find((p) => p.name === 'Markup test item').id;
   // sells 3 at 2,500 (owner price 2,000) => +1,500 mark-up; 1,000 over wholesale x3 = 3,000
@@ -288,9 +288,20 @@ test('mark-up: selling above/below owner price, staff share', async () => {
   assert.equal(Number(b.markup_down), -200);
   assert.equal(Number(b.markup_net), 1300);
   assert.equal(Number(b.over_wholesale), 3000 + 300);
-  assert.equal(b.staff_share, 750);
+  assert.equal(b.ceo_share, 750);
+  assert.equal(r.totals.ceo_share, 750);
+  assert.equal(r.totals.branch_keeps, 1300 - 750);
   assert.equal(r.belowOwnerPrice[0].name, 'Markup test item');
   assert.equal((await call('cashier2', 'GET', '/reports/markup')).status, 403);
+  // the owner sees only the CEO share, not the mark-up
+  const o = await ok('owner', 'GET', '/reports/markup');
+  assert.equal(o.ownerView, true); assert.equal(o.ceoShare, 750);
+  assert.equal(o.staff, undefined); assert.equal(o.totals, undefined); assert.equal(o.belowOwnerPrice, undefined);
+  // owner's sales figures are at the owner's price: the +1,500 mark-up is taken out
+  const mgr = await ok('manager', 'GET', '/reports/summary');
+  const own = await ok('owner', 'GET', '/reports/summary?locationId=1');
+  assert.equal(Math.round(mgr.totals.netSales - own.totals.netSales), 1500);
+  assert.equal(own.totals.ceoShare, 750);
 });
 
 test('backup: owner only, all tables, no password hashes', async () => {
@@ -322,6 +333,46 @@ test('staff: a manager can add a cashier only at their own branch', async () => 
   await ok('manager', 'PUT', `/users/${u.user.id}`, { phone: '0801' });
   const owner = (await ok('owner', 'GET', '/users')).users.find((x) => x.role === 'owner');
   assert.equal((await call('manager', 'PUT', `/users/${owner.id}`, { active: false })).status, 403);
+});
+
+test('transfers by any staff with prices; stock take counting by cashier, applying by manager', async () => {
+  const p = (await ok('cashier2', 'GET', '/products')).products.find((x) => x.name === 'Markup test item');
+  const t = await ok('cashier2', 'POST', '/transfers', { toLocationId: 2, priceMode: 'selling', lines: [{ productId: p.id, qty: 2, unitPrice: 2600 }] });
+  assert.equal(t.transfer.price_mode, 'selling');
+  assert.equal(Number(t.transfer.lines[0].unit_price), 2600);
+  const list = await ok('cashier2', 'GET', '/transfers');
+  assert.equal(Number(list.transfers.find((x) => x.id === t.transfer.id).total_value), 5200);
+  assert.equal((await call('cashier2', 'POST', '/purchase-orders', { lines: [{ productId: p.id, qty: 1 }] })).status, 403);
+  assert.equal((await call('cashier2', 'POST', '/stock-takes', {})).status, 403);
+  const st = await ok('manager', 'POST', '/stock-takes', { title: 'Cashier counts' });
+  await ok('cashier2', 'PUT', `/stock-takes/${st.stockTake.id}/count`, { lines: [{ productId: p.id, qty: 1 }] });
+  assert.equal((await call('cashier2', 'POST', `/stock-takes/${st.stockTake.id}/apply`, {})).status, 403);
+  await ok('manager', 'POST', `/stock-takes/${st.stockTake.id}/cancel`, {});
+});
+
+test('boss requests and payments to the boss with a photo; daily report; branch cards; debts per branch', async () => {
+  const photo = 'data:image/jpeg;base64,' + Buffer.from('fake-jpeg-bytes').toString('base64');
+  await ok('cashier2', 'POST', '/expenses', { kind: 'boss', amount: 3000, method: 'cash', note: 'Fuel for boss car' });
+  const rem = await ok('cashier2', 'POST', '/expenses', { kind: 'remittance', amount: 5000, method: 'transfer', reference: 'TRF123', photo, clientId: 'rem1' });
+  assert.ok(rem.expense.attachment_id);
+  assert.equal((await ok('cashier2', 'POST', '/expenses', { kind: 'remittance', amount: 5000, clientId: 'rem1' })).duplicate, true);
+  const ph = await ok('owner', 'GET', `/attachments/${rem.expense.attachment_id}`);
+  assert.equal(ph.data, photo);
+  assert.equal((await call('cashier2', 'POST', '/expenses', { kind: 'remittance', amount: 1, photo: 'not-a-picture' })).status, 400);
+  const d = await ok('manager', 'GET', '/reports/daily');
+  assert.equal(d.totals.paidToBoss, 5000); assert.equal(d.totals.boss, 3000);
+  assert.equal(d.totals.left, Math.round((d.totals.received - d.totals.expenses - 3000 - 5000) * 100) / 100);
+  assert.ok(d.out.find((e) => e.kind === 'remittance' && e.reference === 'TRF123' && e.attachment_id));
+  const mr = await ok('manager', 'GET', '/reports/money-received?group=day');
+  assert.equal(mr.totals.paidToBoss, 5000);
+  const b = await ok('owner', 'GET', '/reports/branches');
+  const main = b.branches.find((x) => x.name === 'M-Tech Main Branch');
+  assert.equal(Number(main.paid_to_boss), 5000); assert.equal(Number(main.boss), 3000);
+  assert.equal((await call('manager', 'GET', '/reports/branches')).status, 403);
+  const all = await ok('owner', 'GET', '/reports/debtors');
+  assert.ok(all.byBranch.length === 5);
+  const one = await ok('owner', 'GET', '/reports/debtors?locationId=2');
+  assert.ok(one.debtors.every((x) => Number(x.branch_owed) > 0));
 });
 
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {

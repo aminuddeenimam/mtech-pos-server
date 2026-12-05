@@ -78,17 +78,41 @@ async function summary(req, loc, from, to) {
   )).rows[0];
 
   const showMoney = atLeast(req, 'manager');
+  // Mark-up belongs to the branch. The owner's figures are at the owner's price; the owner only sees the CEO share.
+  let ceoShare;
+  if (req.user.role === 'owner') {
+    const MK = `GREATEST(sl.line_total / NULLIF(sl.qty,0) - sl.list_price, 0) * (sl.qty - sl.returned_qty)`;
+    const mk = async (groupSel, groupBy) => (await pool.query(
+      `SELECT ${groupSel} COALESCE(SUM(${MK}),0) AS m FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id
+       WHERE s.status = 'completed' AND sl.list_price IS NOT NULL AND s.timestamp >= $1 AND s.timestamp < $2 AND ${L} ${groupBy}`, P)).rows;
+    const total = Number((await mk('', ''))[0].m);
+    const byD = Object.fromEntries((await mk(`to_char(date_trunc('day', s.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS k,`, 'GROUP BY 1')).map((x) => [x.k, Number(x.m)]));
+    const byU = Object.fromEntries((await mk('s.user_id AS k,', 'GROUP BY 1')).map((x) => [x.k, Number(x.m)]));
+    const byB = Object.fromEntries((await mk('s.location_id AS k,', 'GROUP BY 1')).map((x) => [x.k, Number(x.m)]));
+    const byP = Object.fromEntries((await mk("COALESCE(sl.product_id::text, sl.name) AS k,", 'GROUP BY 1')).map((x) => [x.k, Number(x.m)]));
+    totals.net_sales = Number(totals.net_sales) - total;
+    byDay.forEach((d) => { const m = byD[d.day] || 0; d.revenue = Number(d.revenue) - m; d.profit = Number(d.profit) - m; });
+    staff.forEach((x) => { const m = byU[x.id] || 0; x.revenue = Number(x.revenue) - m; x.profit = Number(x.profit) - m; x.commission = money(x.revenue * Number(x.commission_rate) / 100); });
+    branches.forEach((x) => { const m = byB[x.id] || 0; x.revenue = Number(x.revenue) - m; x.profit = Number(x.profit) - m; });
+    products.forEach((x) => { const m = byP[x.product_id != null ? String(x.product_id) : x.name] || 0; x.revenue = Number(x.revenue) - m; x.profit = Number(x.profit) - m; });
+    for (const c of Object.values(byCategory)) { c.revenue = 0; c.profit = 0; }
+    for (const x of products) { const c = byCategory[x.category || 'Other']; c.revenue += Number(x.revenue); c.profit += Number(x.profit); }
+    const pct = Number((((await pool.query("SELECT value FROM settings WHERE key = 'sales'")).rows[0] || {}).value || {}).markupCeoSharePct || 0);
+    ceoShare = { pct, amount: money(total * pct / 100) };
+  }
+  const grossProfitOut = money(Number(totals.net_sales) - cost);
   const out = {
     from, to,
     totals: {
       salesCount: totals.sales_count, gross: money(totals.gross), discounts: money(totals.discounts),
-      netSales: money(totals.net_sales), refunds: money(totals.refunds),
+      netSales: money(Number(totals.net_sales)), refunds: money(totals.refunds),
       averageSale: totals.sales_count ? money(Number(totals.net_sales) / totals.sales_count) : 0,
       creditGiven: money(totals.still_owed_from_period),
       voids: voids.n, voidedValue: money(voids.total),
       ...(showMoney ? {
-        cost, grossProfit, marginPct: Number(totals.net_sales) ? Math.round((grossProfit / Number(totals.net_sales)) * 1000) / 10 : 0,
-        expenses: money(expenses), netProfit: money(grossProfit - expenses),
+        cost, grossProfit: grossProfitOut, marginPct: Number(totals.net_sales) ? Math.round((grossProfitOut / Number(totals.net_sales)) * 1000) / 10 : 0,
+        expenses: money(expenses), netProfit: money(grossProfitOut - expenses + (ceoShare ? ceoShare.amount : 0)),
+        ...(ceoShare ? { ceoSharePct: ceoShare.pct, ceoShare: ceoShare.amount, atOwnerPrice: true } : {}),
       } : {}),
     },
     moneyIn: money_in,
@@ -125,11 +149,21 @@ r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
                 COALESCE(SUM(sl.qty - sl.returned_qty),0)::int AS qty, COALESCE(SUM(sl.line_total),0) AS revenue`;
   const totals = (await pool.query(`SELECT ${cols} ${base}`, P)).rows[0];
   const salesCfg = (await pool.query("SELECT value FROM settings WHERE key = 'sales'")).rows[0]?.value || {};
-  const share = Number(salesCfg.markupStaffSharePct || 0);
+  const share = Number(salesCfg.markupCeoSharePct || 0); // the CEO's percentage of each branch's mark-up
+  if (req.user.role === 'owner') {
+    // the owner does not see branch mark-up — only the CEO share it produces
+    const br = (await pool.query(
+      `SELECT l.id, l.name, COALESCE(SUM(GREATEST(${m},0)),0) AS up ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN locations l ON l.id = s.location_id')} GROUP BY l.id ORDER BY l.id`, P)).rows;
+    const days = (await pool.query(
+      `SELECT to_char(date_trunc('day', s.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS day, COALESCE(SUM(GREATEST(${m},0)),0) AS up ${base} GROUP BY 1 ORDER BY 1`, P)).rows;
+    const branchesOut = br.map((b) => ({ id: b.id, name: b.name, ceo_share: money(Number(b.up) * share / 100) }));
+    return { from, to, ownerView: true, ceoSharePct: share, ceoShare: money(branchesOut.reduce((a, b) => a + b.ceo_share, 0)),
+      branches: branchesOut, byDay: days.map((d) => ({ day: d.day, ceo_share: money(Number(d.up) * share / 100) })) };
+  }
   const staff = (await pool.query(
     `SELECT u.id, u.name, ${cols} ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN users u ON u.id = s.user_id')}
      GROUP BY u.id ORDER BY markup_net DESC`, P
-  )).rows.map((x) => ({ ...x, staff_share: money(Math.max(Number(x.markup_up), 0) * share / 100) }));
+  )).rows.map((x) => ({ ...x, ceo_share: money(Math.max(Number(x.markup_up), 0) * share / 100), branch_keeps: money(Number(x.markup_net) - Math.max(Number(x.markup_up), 0) * share / 100) }));
   const products = (await pool.query(
     `SELECT sl.product_id, sl.name, ${cols} ${base} GROUP BY sl.product_id, sl.name ORDER BY markup_net DESC LIMIT 50`, P
   )).rows;
@@ -146,7 +180,8 @@ r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
      ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id LEFT JOIN users u ON u.id = s.user_id')} AND ${m} < 0
      ORDER BY ${m} LIMIT 50`, P
   )).rows;
-  return { from, to, staffSharePct: share, totals: { ...totals, staff_share_total: money(Number(totals.markup_up) * share / 100) }, staff, products, branches, byDay, belowOwnerPrice: below };
+  const ceo = money(Number(totals.markup_up) * share / 100);
+  return { from, to, ceoSharePct: share, totals: { ...totals, ceo_share: ceo, branch_keeps: money(Number(totals.markup_net) - ceo) }, staff, products, branches, byDay, belowOwnerPrice: below };
 }));
 
 // Money received: every payment in (sales, part payments of debts, layaway deposits) minus refunds,
@@ -180,10 +215,22 @@ r.get('/reports/money-received', requireRole('manager'), wrap(async (req) => {
      FROM payments p LEFT JOIN customers c ON c.id = p.customer_id
      WHERE ${W} GROUP BY p.customer_id, c.name, c.phone, c.type, c.balance ORDER BY total DESC`, P
   )).rows;
+  const outs = (await pool.query(
+    `SELECT to_char(date_trunc('${group}', e.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS period, e.kind, COALESCE(SUM(e.amount),0) AS total
+     FROM expenses e WHERE e.deleted_at IS NULL AND e.timestamp >= $1 AND e.timestamp < $2 AND ($3::int IS NULL OR e.location_id = $3) GROUP BY 1, 2`, P
+  )).rows;
+  for (const o of outs) {
+    let row = periods.find((x) => x.period === o.period);
+    if (!row) { row = { period: o.period, at_sale: 0, debt_payments: 0, deposits: 0, refunds: 0, cash: 0, transfer: 0, pos: 0, other: 0, net: 0, payments: 0 }; periods.push(row); }
+    row[{ expense: 'expenses', boss: 'boss', remittance: 'paid_to_boss' }[o.kind]] = Number(o.total);
+  }
+  periods.sort((a, b) => a.period.localeCompare(b.period));
+  for (const x of periods) { x.expenses = Number(x.expenses || 0); x.boss = Number(x.boss || 0); x.paid_to_boss = Number(x.paid_to_boss || 0); x.left = money(Number(x.net) - x.expenses - x.boss - x.paid_to_boss); }
   const sum = (k) => money(periods.reduce((a, x) => a + Number(x[k]), 0));
   return { from, to, group, periods, customers,
     totals: { atSale: sum('at_sale'), debtPayments: sum('debt_payments'), deposits: sum('deposits'), refunds: sum('refunds'),
       cash: sum('cash'), transfer: sum('transfer'), pos: sum('pos'), other: sum('other'), net: sum('net'),
+      expenses: sum('expenses'), boss: sum('boss'), paidToBoss: sum('paid_to_boss'), left: sum('left'),
       payments: periods.reduce((a, x) => a + x.payments, 0) } };
 }));
 
@@ -216,10 +263,10 @@ r.get('/reports/stock-received', requireRole('manager'), wrap(async (req) => {
   const loc = branchOf(req);
   const transfers = (await pool.query(
     `SELECT t.id, t.transfer_no, t.received_at, f.name AS from_name, u.name AS received_by,
-       (SELECT json_agg(json_build_object('name', tl.name, 'qty', tl.qty, 'price', p.retail_price) ORDER BY tl.name)
+       (SELECT json_agg(json_build_object('name', tl.name, 'qty', tl.qty, 'price', COALESCE(tl.unit_price, p.retail_price)) ORDER BY tl.name)
         FROM transfer_lines tl JOIN products p ON p.id = tl.product_id WHERE tl.transfer_id = t.id) AS lines,
        (SELECT COALESCE(SUM(tl.qty),0)::int FROM transfer_lines tl WHERE tl.transfer_id = t.id) AS units,
-       (SELECT COALESCE(SUM(tl.qty * p.retail_price),0) FROM transfer_lines tl JOIN products p ON p.id = tl.product_id WHERE tl.transfer_id = t.id) AS value
+       (SELECT COALESCE(SUM(tl.qty * COALESCE(tl.unit_price, p.retail_price)),0) FROM transfer_lines tl JOIN products p ON p.id = tl.product_id WHERE tl.transfer_id = t.id) AS value
      FROM transfers t JOIN locations f ON f.id = t.from_location_id LEFT JOIN users u ON u.id = t.received_by
      WHERE t.to_location_id = $3 AND t.status = 'received' AND t.received_at >= $1 AND t.received_at < $2 ORDER BY t.received_at DESC`, [from, to, loc]
   )).rows;
@@ -258,22 +305,52 @@ r.get('/reports/slow-movers', requireRole('manager'), wrap(async (req) => {
   return { days, products: rows };
 }));
 
-// Who owes, and how old the debt is
+// Who owes, and how old the debt is. With a branch: only debts from that branch's sales.
 r.get('/reports/debtors', wrap(async (req) => {
+  const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
   const { rows } = await pool.query(
-    `SELECT c.id, c.name, c.phone, c.business_name, c.balance, c.credit_limit,
+    `SELECT c.id, c.name, c.phone, c.business_name, c.balance AS account_balance, c.credit_limit,
+       COALESCE(SUM(s.balance_due),0) AS branch_owed,
        COALESCE(SUM(s.balance_due) FILTER (WHERE s.timestamp > now() - interval '30 days'),0) AS d0_30,
        COALESCE(SUM(s.balance_due) FILTER (WHERE s.timestamp <= now() - interval '30 days' AND s.timestamp > now() - interval '60 days'),0) AS d31_60,
        COALESCE(SUM(s.balance_due) FILTER (WHERE s.timestamp <= now() - interval '60 days' AND s.timestamp > now() - interval '90 days'),0) AS d61_90,
        COALESCE(SUM(s.balance_due) FILTER (WHERE s.timestamp <= now() - interval '90 days'),0) AS d90_plus,
-       MIN(s.timestamp) FILTER (WHERE s.balance_due > 0) AS oldest_unpaid,
+       MIN(s.timestamp) AS oldest_unpaid, COUNT(s.id)::int AS unpaid_invoices,
        (SELECT MAX(timestamp) FROM payments p WHERE p.customer_id = c.id AND p.kind = 'debt') AS last_payment
-     FROM customers c LEFT JOIN sales_v2 s ON s.customer_id = c.id AND s.status = 'completed' AND s.balance_due > 0
-     WHERE c.deleted_at IS NULL AND c.balance > 0 GROUP BY c.id ORDER BY c.balance DESC`
+     FROM customers c LEFT JOIN sales_v2 s ON s.customer_id = c.id AND s.status = 'completed' AND s.balance_due > 0 AND ($1::int IS NULL OR s.location_id = $1)
+     WHERE c.deleted_at IS NULL GROUP BY c.id
+     HAVING ($1::int IS NULL AND c.balance > 0) OR COALESCE(SUM(s.balance_due),0) > 0
+     ORDER BY CASE WHEN $1::int IS NULL THEN c.balance ELSE COALESCE(SUM(s.balance_due),0) END DESC`, [loc]
   );
-  const total = rows.reduce((a, x) => a + Number(x.balance), 0);
-  const aging = ['d0_30', 'd31_60', 'd61_90', 'd90_plus'].map((k) => ({ bucket: k, total: money(rows.reduce((a, x) => a + Number(x[k]), 0)) }));
-  return { debtors: rows, total: money(total), aging };
+  // all branches: the full account balance (includes opening balances); one branch: what was owed from its sales
+  const debtors = rows.map((x) => ({ ...x, balance: loc ? Number(x.branch_owed) : Number(x.account_balance) }));
+  const total = debtors.reduce((a, x) => a + Number(x.balance), 0);
+  const aging = ['d0_30', 'd31_60', 'd61_90', 'd90_plus'].map((k) => ({ bucket: k, total: money(debtors.reduce((a, x) => a + Number(x[k]), 0)) }));
+  const byBranch = (await pool.query(
+    `SELECT l.id, l.name, COALESCE(SUM(s.balance_due),0) AS owed, COUNT(DISTINCT s.customer_id)::int AS customers, COUNT(s.id)::int AS invoices
+     FROM locations l LEFT JOIN sales_v2 s ON s.location_id = l.id AND s.status = 'completed' AND s.balance_due > 0
+     WHERE ($1::int IS NULL OR l.id = $1) GROUP BY l.id ORDER BY owed DESC`, [loc])).rows;
+  return { debtors, total: money(total), aging, byBranch, locationId: loc };
+}));
+
+// One card per branch: sales, profit, money in, expenses, boss, debts, stock value
+r.get('/reports/branches', requireRole('owner'), wrap(async (req) => {
+  const { from, to } = range(req);
+  const { rows } = await pool.query(
+    `SELECT l.id, l.name,
+       (SELECT COUNT(*)::int FROM sales_v2 s WHERE s.location_id = l.id AND s.status = 'completed' AND s.timestamp >= $1 AND s.timestamp < $2) AS sales,
+       (SELECT COALESCE(SUM(total - refunded_total),0) FROM sales_v2 s WHERE s.location_id = l.id AND s.status = 'completed' AND s.timestamp >= $1 AND s.timestamp < $2) AS revenue,
+       (SELECT COALESCE(SUM(total - refunded_total - cost_total),0) FROM sales_v2 s WHERE s.location_id = l.id AND s.status = 'completed' AND s.timestamp >= $1 AND s.timestamp < $2) AS profit,
+       (SELECT COALESCE(SUM(amount),0) FROM payments p WHERE p.location_id = l.id AND p.timestamp >= $1 AND p.timestamp < $2) AS received,
+       (SELECT COALESCE(SUM(amount),0) FROM expenses e WHERE e.location_id = l.id AND e.deleted_at IS NULL AND e.kind = 'expense' AND e.timestamp >= $1 AND e.timestamp < $2) AS expenses,
+       (SELECT COALESCE(SUM(amount),0) FROM expenses e WHERE e.location_id = l.id AND e.deleted_at IS NULL AND e.kind = 'boss' AND e.timestamp >= $1 AND e.timestamp < $2) AS boss,
+       (SELECT COALESCE(SUM(amount),0) FROM expenses e WHERE e.location_id = l.id AND e.deleted_at IS NULL AND e.kind = 'remittance' AND e.timestamp >= $1 AND e.timestamp < $2) AS paid_to_boss,
+       (SELECT COALESCE(SUM(balance_due),0) FROM sales_v2 s WHERE s.location_id = l.id AND s.status = 'completed') AS debts,
+       (SELECT COALESCE(SUM(GREATEST(st.qty,0) * p.retail_price),0) FROM stock st JOIN products p ON p.id = st.product_id AND p.deleted_at IS NULL WHERE st.location_id = l.id) AS stock_value,
+       (SELECT COALESCE(SUM(GREATEST(st.qty,0)),0)::int FROM stock st JOIN products p ON p.id = st.product_id AND p.deleted_at IS NULL WHERE st.location_id = l.id) AS units
+     FROM locations l WHERE l.active ORDER BY l.id`, [from, to]
+  );
+  return { from, to, branches: rows.map((b) => ({ ...b, left: money(Number(b.received) - Number(b.expenses) - Number(b.boss) - Number(b.paid_to_boss)) })) };
 }));
 
 // Stock value, low stock, negative stock
