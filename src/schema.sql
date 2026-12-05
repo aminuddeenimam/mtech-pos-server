@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS users (
 );
 ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
 UPDATE users SET role = 'cashier' WHERE role = 'staff';
-ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner', 'manager', 'cashier'));
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('owner', 'manager', 'cashier', 'viewer'));
 ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_rate NUMERIC(5,2) NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT true;

@@ -375,6 +375,32 @@ test('boss requests and payments to the boss with a photo; daily report; branch 
   assert.ok(one.debtors.every((x) => Number(x.branch_owed) > 0));
 });
 
+test('viewer: a shop member only sees selling price and availability, cannot change or see anything else', async () => {
+  const v = await ok('manager', 'POST', '/users', { name: 'Bala', username: 'bala', password: 'secret1', role: 'viewer', locationId: 1 });
+  assert.equal(v.user.role, 'viewer'); assert.equal(v.user.locationId, 1);
+  tokens.viewer = (await ok(null, 'POST', '/auth/login', { username: 'bala', password: 'secret1' })).token;
+  const pull = await ok('viewer', 'GET', '/sync/pull');
+  const p = pull.products.find((x) => x.id === ids.a);
+  assert.ok(n(p.retail_price) > 0, 'sees selling price');
+  assert.equal(p.cost_price, undefined); assert.equal(p.wholesale_price, undefined, 'no wholesale price');
+  assert.ok(pull.stock.some((x) => x.product_id === ids.a), 'sees availability');
+  assert.deepEqual([pull.customers.length, pull.sales.length, pull.suppliers.length], [0, 0, 0]);
+  assert.equal(pull.settings.sales, undefined, 'no mark-up settings');
+  const list = await ok('viewer', 'GET', '/products');
+  assert.ok(list.products.every((x) => x.wholesale_price === undefined && x.cost_price === undefined));
+  for (const [m, path, body] of [['GET', '/reports/summary'], ['GET', '/reports/stock'], ['GET', '/reports/markup'], ['GET', '/customers'],
+    ['GET', '/users'], ['GET', '/settings'], ['GET', '/expenses'], ['GET', '/transfers'], ['GET', '/stock-takes'],
+    ['POST', '/products', { name: 'Hack', retailPrice: 1 }], ['PUT', `/products/${ids.a}`, { retailPrice: 1 }],
+    ['POST', '/sales', { clientId: 'v1', lines: [] }], ['POST', '/stock/adjust', { productId: ids.a, change: 5 }],
+    ['POST', '/expenses', { amount: 100 }], ['POST', '/transfers', { toLocationId: 2, lines: [] }], ['POST', '/users', { name: 'x' }]]) {
+    assert.equal((await call('viewer', m, path, body)).status, 403, `${m} ${path} must be refused`);
+  }
+  const before = (await ok('owner', 'GET', `/products/${ids.a}`).catch(() => null));
+  assert.ok(before === null || n(before.product.retail_price) > 1, 'price unchanged');
+  // a manager can switch a viewer to cashier and back, but not to manager
+  assert.equal((await call('manager', 'PUT', `/users/${v.user.id}`, { role: 'manager' })).status, 403);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

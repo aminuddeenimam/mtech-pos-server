@@ -44,7 +44,7 @@ const wrap = (fn) => async (req, res) => {
 // owner:   everything, every branch
 // manager: everything at their branch except staff, branches and settings; sees cost and profit
 // cashier: sell, take debt payments, add customers, view stock; no cost prices, no voids/returns
-const RANK = { cashier: 1, manager: 2, owner: 3 };
+const RANK = { viewer: 0, cashier: 1, manager: 2, owner: 3 };
 const atLeast = (req, role) => RANK[req.user.role] >= RANK[role];
 function requireRole(role) {
   return (req, res, next) => (atLeast(req, role) ? next() : res.status(403).json({ error: 'You do not have permission to do this' }));

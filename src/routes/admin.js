@@ -26,6 +26,15 @@ r.post('/auth/login', wrap(async (req) => {
 
 r.use(authMiddleware);
 
+// Viewers (shop members) may only look items up: selling price and availability. Everything else is refused here.
+const VIEWER_ALLOWED = [['GET', /^\/auth\/me$/], ['POST', /^\/auth\/change-password$/], ['GET', /^\/locations$/],
+  ['GET', /^\/sync\/pull$/], ['GET', /^\/products$/], ['GET', /^\/products\/lookup$/]];
+r.use((req, res, next) => {
+  if (req.user.role !== 'viewer') return next();
+  if (VIEWER_ALLOWED.some(([m, re]) => m === req.method && re.test(req.path))) return next();
+  return res.status(403).json({ error: 'This account can only check prices and availability' });
+});
+
 r.get('/auth/me', wrap(async (req) => {
   const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
   if (!rows[0] || !rows[0].active) throw notFound('User not found');
@@ -85,11 +94,11 @@ r.get('/users', requireRole('manager'), wrap(async (req) => {
 r.post('/users', requireRole('manager'), wrap(async (req) => {
   let { name, username, password, role, locationId, phone = '', commissionRate = 0 } = req.body || {};
   if (req.user.role === 'manager') {
-    if (role !== 'cashier') throw forbidden('A manager can only add cashiers');
+    if (!['cashier', 'viewer'].includes(role)) throw forbidden('A manager can only add cashiers and viewers');
     locationId = req.user.locationId; // always their own branch
   }
   if (!name || !username || !password || !role) throw bad('Name, username, password and role are required');
-  if (!['owner', 'manager', 'cashier'].includes(role)) throw bad('Role must be owner, manager or cashier');
+  if (!['owner', 'manager', 'cashier', 'viewer'].includes(role)) throw bad('Role must be owner, manager, cashier or viewer');
   if (role !== 'owner' && !locationId) throw bad('Choose the branch this person works at');
   if (password.length < 6) throw bad('Password must be at least 6 characters');
   const { rows } = await pool.query(
@@ -105,9 +114,9 @@ r.put('/users/:id', requireRole('manager'), wrap(async (req) => {
   let { name, role, locationId, phone, commissionRate, active, password } = req.body || {};
   if (req.user.role === 'manager') {
     const t = (await pool.query('SELECT role, location_id FROM users WHERE id = $1', [req.params.id])).rows[0];
-    if (!t || t.role !== 'cashier' || t.location_id !== req.user.locationId) throw forbidden('A manager can only change cashiers at their own branch');
-    if (role && role !== 'cashier') throw forbidden('A manager cannot promote staff');
-    role = undefined; locationId = undefined; // stay a cashier at this branch
+    if (!t || !['cashier', 'viewer'].includes(t.role) || t.location_id !== req.user.locationId) throw forbidden('A manager can only change cashiers and viewers at their own branch');
+    if (role && !['cashier', 'viewer'].includes(role)) throw forbidden('A manager cannot promote staff');
+    locationId = undefined; // stays at this branch (can switch between cashier and viewer)
   }
   if (Number(req.params.id) === req.user.userId && (active === false || (role && role !== 'owner'))) {
     throw bad("You can't switch off or demote your own owner account");

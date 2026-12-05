@@ -14,6 +14,7 @@ const PRODUCT_FIELDS = {
 function hideCost(req, p) {
   if (atLeast(req, 'manager')) return p;
   const { cost_price, ...rest } = p; // eslint-disable-line no-unused-vars
+  if (req.user.role === 'viewer') { delete rest.wholesale_price; delete rest.wholesale_min_qty; delete rest.supplier_id; }
   return rest;
 }
 

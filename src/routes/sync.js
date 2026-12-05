@@ -27,6 +27,18 @@ r.get('/sync/pull', wrap(async (req) => {
     pool.query('SELECT key, value FROM settings'),
     pool.query('SELECT id, name, role, location_id, active FROM users'),
   ]);
+  if (req.user.role === 'viewer') {
+    const biz = settings.rows.find((x) => x.key === 'business');
+    return {
+      serverTime, full,
+      products: products.rows.map((p) => hideCost(req, p)),
+      stock: stock.rows.map(({ product_id, location_id, qty, shelf, updated_at }) => ({ product_id, location_id, qty, shelf, updated_at })),
+      customers: [], suppliers: [], sales: [],
+      locations: locations.rows.map(({ id, name, active }) => ({ id, name, active })),
+      settings: biz ? { business: { name: biz.value.name, logo: biz.value.logo } } : {},
+      users: users.rows.filter((u) => u.id === req.user.userId),
+    };
+  }
   const salesQ = await pool.query(
     `SELECT s.*, u.name AS cashier_name FROM sales_v2 s LEFT JOIN users u ON u.id = s.user_id
      WHERE s.updated_at > $1 AND ($2::int IS NULL OR s.location_id = $2) ${full ? "AND s.timestamp > now() - interval '90 days'" : ''}
