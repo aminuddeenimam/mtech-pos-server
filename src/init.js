@@ -33,7 +33,7 @@ const DEFAULT_SETTINGS = {
     cashierMaxDiscountPct: 10,       // cashiers can't give more than this without a manager
     allowNegativeStock: true,        // offline sales may oversell; it is flagged in reports
     loyaltyPointsPer1000: 1,         // 1 point per ₦1,000 spent (0 = off)
-    markupCeoSharePct: 0,            // the CEO's percentage of each branch's mark-up (selling above the owner's price)
+    markupCeoSharePct: 20,           // the CEO's percentage of each branch's mark-up (selling above the owner's price)
   },
 };
 
@@ -76,6 +76,10 @@ async function initDatabase() {
       [key, JSON.stringify(value)]
     );
   }
+
+  // CEO share of mark-up was added later: give existing shops the 20% the owner asked for (once; owner can change it after)
+  await pool.query(`UPDATE settings SET value = (value - 'markupStaffSharePct') || '{"markupCeoSharePct": 20}'::jsonb
+    WHERE key = 'sales' AND NOT (value ? 'markupCeoSharePct')`);
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
   if (rows[0].n === 0) {
