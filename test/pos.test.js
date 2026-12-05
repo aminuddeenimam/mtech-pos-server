@@ -299,3 +299,48 @@ test('backup: owner only, all tables, no password hashes', async () => {
   assert.ok(b.counts.products >= 4 && b.counts.sales_v2 >= 5 && b.counts.customer_ledger >= 1);
   assert.ok(b.tables.users.every((u) => u.password_hash === undefined));
 });
+
+test('reports: money received by period and customer, who buys, stock received', async () => {
+  const m = await ok('manager', 'GET', '/reports/money-received?group=month');
+  assert.ok(m.periods.length >= 1);
+  assert.ok(m.totals.debtPayments >= 40000, 'part payments of debts are counted');
+  assert.ok(m.customers.find((c) => c.name === 'Musa Phones' && Number(c.debt_payments) >= 40000));
+  assert.equal(m.totals.net, m.totals.cash + m.totals.transfer + m.totals.pos + m.totals.other);
+  const c = await ok('cashier2', 'GET', '/reports/customers');
+  assert.ok(c.segments.find((s) => s.segment === 'walkin'));
+  assert.ok(c.segments.find((s) => s.segment === 'wholesale'));
+  const sr = await ok('owner', 'GET', '/reports/stock-received?locationId=2');
+  assert.equal(sr.byBranch[0].from, 'M-Tech Main Branch');
+  assert.equal(sr.byBranch[0].units, 7);
+});
+
+test('staff: a manager can add a cashier only at their own branch', async () => {
+  assert.equal((await call('manager', 'POST', '/users', { name: 'X', username: 'mgrx', password: 'secret1', role: 'manager', locationId: 1 })).status, 403);
+  const u = await ok('manager', 'POST', '/users', { name: 'Hadiza', username: 'hadiza', password: 'secret1', role: 'cashier', locationId: 3 });
+  assert.equal(u.user.locationId, 1, 'forced to the manager branch');
+  assert.equal((await call('manager', 'PUT', `/users/${u.user.id}`, { role: 'owner' })).status, 403);
+  await ok('manager', 'PUT', `/users/${u.user.id}`, { phone: '0801' });
+  const owner = (await ok('owner', 'GET', '/users')).users.find((x) => x.role === 'owner');
+  assert.equal((await call('manager', 'PUT', `/users/${owner.id}`, { active: false })).status, 403);
+});
+
+test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
+  assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
+  assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);
+  assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'reset', password: 'newpass99' })).status, 400);
+  await ok('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'newpass99', locationId: 2 });
+  const mjc = (await ok('owner', 'GET', '/products?locationId=2')).products;
+  assert.ok(mjc.every((p) => p.qty === 0));
+  const main = (await ok('owner', 'GET', '/products?locationId=1')).products;
+  assert.ok(main.some((p) => p.qty > 0), 'other branches untouched');
+  const r = await ok('owner', 'POST', '/admin/reset', { parts: ['sales'], confirm: 'RESET', password: 'newpass99' });
+  assert.ok(r.done.sales > 0);
+  assert.equal((await ok('owner', 'GET', '/sales')).sales.length, 0);
+  assert.ok((await ok('owner', 'GET', '/customers')).customers.every((c) => Number(c.balance) === 0));
+  assert.ok((await ok('owner', 'GET', '/products')).products.length > 0);
+  const st = await ok('owner', 'GET', '/settings');
+  assert.ok(st.settings.lastReset);
+  await ok('owner', 'POST', '/admin/reset', { parts: 'everything', confirm: 'RESET', password: 'newpass99' });
+  assert.equal((await ok('owner', 'GET', '/products')).products.length, 0);
+  assert.equal((await ok('owner', 'GET', '/users')).users.length >= 3, true, 'staff kept');
+});

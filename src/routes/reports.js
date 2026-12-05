@@ -149,6 +149,98 @@ r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
   return { from, to, staffSharePct: share, totals: { ...totals, staff_share_total: money(Number(totals.markup_up) * share / 100) }, staff, products, branches, byDay, belowOwnerPrice: below };
 }));
 
+// Money received: every payment in (sales, part payments of debts, layaway deposits) minus refunds,
+// grouped by day / week / month / year, by method, and by customer.
+r.get('/reports/money-received', requireRole('manager'), wrap(async (req) => {
+  const { from, to } = range(req);
+  const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
+  const group = ['day', 'week', 'month', 'year'].includes(req.query.group) ? req.query.group : 'day';
+  const P = [from, to, loc];
+  const W = `p.timestamp >= $1 AND p.timestamp < $2 AND ($3::int IS NULL OR p.location_id = $3)`;
+  const periods = (await pool.query(
+    `SELECT to_char(date_trunc('${group}', p.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS period,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'sale'),0) AS at_sale,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'debt'),0) AS debt_payments,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'deposit'),0) AS deposits,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'refund'),0) AS refunds,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'cash'),0) AS cash,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'transfer'),0) AS transfer,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'pos'),0) AS pos,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.method = 'other'),0) AS other,
+       COALESCE(SUM(p.amount),0) AS net, COUNT(*) FILTER (WHERE p.amount > 0)::int AS payments
+     FROM payments p WHERE ${W} GROUP BY 1 ORDER BY 1`, P
+  )).rows;
+  const customers = (await pool.query(
+    `SELECT p.customer_id, COALESCE(c.name, 'Walk-in customers') AS name, c.phone, c.type,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind IN ('sale','deposit')),0) AS paid_at_sale,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'debt'),0) AS debt_payments,
+       COALESCE(SUM(p.amount) FILTER (WHERE p.kind = 'refund'),0) AS refunds,
+       COALESCE(SUM(p.amount),0) AS total, COUNT(*) FILTER (WHERE p.amount > 0)::int AS payments,
+       MAX(p.timestamp) AS last_payment, c.balance
+     FROM payments p LEFT JOIN customers c ON c.id = p.customer_id
+     WHERE ${W} GROUP BY p.customer_id, c.name, c.phone, c.type, c.balance ORDER BY total DESC`, P
+  )).rows;
+  const sum = (k) => money(periods.reduce((a, x) => a + Number(x[k]), 0));
+  return { from, to, group, periods, customers,
+    totals: { atSale: sum('at_sale'), debtPayments: sum('debt_payments'), deposits: sum('deposits'), refunds: sum('refunds'),
+      cash: sum('cash'), transfer: sum('transfer'), pos: sum('pos'), other: sum('other'), net: sum('net'),
+      payments: periods.reduce((a, x) => a + x.payments, 0) } };
+}));
+
+// Who buys: walk-in vs retail vs wholesale customers, and the top customers (for pie charts)
+r.get('/reports/customers', wrap(async (req) => {
+  const { from, to } = range(req);
+  const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
+  const P = [from, to, loc];
+  const W = `s.status = 'completed' AND s.timestamp >= $1 AND s.timestamp < $2 AND ($3::int IS NULL OR s.location_id = $3)`;
+  const segments = (await pool.query(
+    `SELECT CASE WHEN s.customer_id IS NULL THEN 'walkin' ELSE c.type END AS segment,
+       COUNT(*)::int AS sales, COALESCE(SUM(s.total - s.refunded_total),0) AS revenue,
+       COUNT(DISTINCT s.customer_id)::int AS customers
+     FROM sales_v2 s LEFT JOIN customers c ON c.id = s.customer_id WHERE ${W} GROUP BY 1 ORDER BY revenue DESC`, P
+  )).rows;
+  const top = (await pool.query(
+    `SELECT c.id, c.name, c.phone, c.type, c.balance, COUNT(s.id)::int AS sales,
+       COALESCE(SUM(s.total - s.refunded_total),0) AS revenue,
+       COALESCE(SUM((SELECT COALESCE(SUM(amount),0) FROM payments p WHERE p.sale_id = s.id AND p.kind IN ('sale','deposit'))),0) AS paid_at_sale,
+       (SELECT COALESCE(SUM(amount),0) FROM payments p WHERE p.customer_id = c.id AND p.kind = 'debt' AND p.timestamp >= $1 AND p.timestamp < $2) AS debt_payments
+     FROM sales_v2 s JOIN customers c ON c.id = s.customer_id WHERE ${W}
+     GROUP BY c.id ORDER BY revenue DESC LIMIT 50`, P
+  )).rows.map((x) => ({ ...x, credit_given: money(Number(x.revenue) - Number(x.paid_at_sale)) }));
+  return { from, to, segments, top };
+}));
+
+// Stock received: from other branches (transfers in), from suppliers (purchase orders) and restocks
+r.get('/reports/stock-received', requireRole('manager'), wrap(async (req) => {
+  const { from, to } = range(req);
+  const loc = branchOf(req);
+  const transfers = (await pool.query(
+    `SELECT t.id, t.transfer_no, t.received_at, f.name AS from_name, u.name AS received_by,
+       (SELECT json_agg(json_build_object('name', tl.name, 'qty', tl.qty, 'price', p.retail_price) ORDER BY tl.name)
+        FROM transfer_lines tl JOIN products p ON p.id = tl.product_id WHERE tl.transfer_id = t.id) AS lines,
+       (SELECT COALESCE(SUM(tl.qty),0)::int FROM transfer_lines tl WHERE tl.transfer_id = t.id) AS units,
+       (SELECT COALESCE(SUM(tl.qty * p.retail_price),0) FROM transfer_lines tl JOIN products p ON p.id = tl.product_id WHERE tl.transfer_id = t.id) AS value
+     FROM transfers t JOIN locations f ON f.id = t.from_location_id LEFT JOIN users u ON u.id = t.received_by
+     WHERE t.to_location_id = $3 AND t.status = 'received' AND t.received_at >= $1 AND t.received_at < $2 ORDER BY t.received_at DESC`, [from, to, loc]
+  )).rows;
+  const byBranch = {};
+  for (const t of transfers) {
+    const b = (byBranch[t.from_name] = byBranch[t.from_name] || { from: t.from_name, transfers: 0, units: 0, value: 0 });
+    b.transfers++; b.units += t.units; b.value += Number(t.value);
+  }
+  const suppliers = (await pool.query(
+    `SELECT COALESCE(sp.name, 'No supplier') AS supplier, COUNT(DISTINCT m.ref_id)::int AS orders, COALESCE(SUM(m.qty_change),0)::int AS units,
+       COALESCE(SUM(m.qty_change * m.unit_cost),0) AS cost
+     FROM stock_movements m JOIN purchase_orders po ON po.id = m.ref_id AND m.ref_type = 'po' LEFT JOIN suppliers sp ON sp.id = po.supplier_id
+     WHERE m.reason = 'receive' AND m.location_id = $3 AND m.timestamp >= $1 AND m.timestamp < $2 GROUP BY 1 ORDER BY units DESC`, [from, to, loc]
+  )).rows;
+  const restock = (await pool.query(
+    `SELECT COUNT(*)::int AS times, COALESCE(SUM(qty_change),0)::int AS units, COALESCE(SUM(qty_change * COALESCE(unit_cost,0)),0) AS cost
+     FROM stock_movements WHERE reason IN ('restock','opening') AND qty_change > 0 AND location_id = $3 AND timestamp >= $1 AND timestamp < $2`, [from, to, loc]
+  )).rows[0];
+  return { from, to, transfers, byBranch: Object.values(byBranch), suppliers, restock };
+}));
+
 // Products that are not selling: in stock but no sales in N days
 r.get('/reports/slow-movers', requireRole('manager'), wrap(async (req) => {
   const loc = branchOf(req);

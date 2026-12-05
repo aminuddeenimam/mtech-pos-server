@@ -2,7 +2,7 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const { signToken, authMiddleware } = require('../auth');
-const { pool, wrap, bad, notFound, forbidden, requireRole, atLeast, audit, HttpError } = require('../lib');
+const { pool, tx, wrap, bad, notFound, forbidden, requireRole, atLeast, audit, HttpError, moveStock } = require('../lib');
 
 const r = express.Router();
 
@@ -82,8 +82,12 @@ r.get('/users', requireRole('manager'), wrap(async (req) => {
   return { users: rows.map(publicUser) };
 }));
 
-r.post('/users', requireRole('owner'), wrap(async (req) => {
-  const { name, username, password, role, locationId, phone = '', commissionRate = 0 } = req.body || {};
+r.post('/users', requireRole('manager'), wrap(async (req) => {
+  let { name, username, password, role, locationId, phone = '', commissionRate = 0 } = req.body || {};
+  if (req.user.role === 'manager') {
+    if (role !== 'cashier') throw forbidden('A manager can only add cashiers');
+    locationId = req.user.locationId; // always their own branch
+  }
   if (!name || !username || !password || !role) throw bad('Name, username, password and role are required');
   if (!['owner', 'manager', 'cashier'].includes(role)) throw bad('Role must be owner, manager or cashier');
   if (role !== 'owner' && !locationId) throw bad('Choose the branch this person works at');
@@ -97,8 +101,14 @@ r.post('/users', requireRole('owner'), wrap(async (req) => {
   return { user: publicUser(rows[0]) };
 }));
 
-r.put('/users/:id', requireRole('owner'), wrap(async (req) => {
-  const { name, role, locationId, phone, commissionRate, active, password } = req.body || {};
+r.put('/users/:id', requireRole('manager'), wrap(async (req) => {
+  let { name, role, locationId, phone, commissionRate, active, password } = req.body || {};
+  if (req.user.role === 'manager') {
+    const t = (await pool.query('SELECT role, location_id FROM users WHERE id = $1', [req.params.id])).rows[0];
+    if (!t || t.role !== 'cashier' || t.location_id !== req.user.locationId) throw forbidden('A manager can only change cashiers at their own branch');
+    if (role && role !== 'cashier') throw forbidden('A manager cannot promote staff');
+    role = undefined; locationId = undefined; // stay a cashier at this branch
+  }
   if (Number(req.params.id) === req.user.userId && (active === false || (role && role !== 'owner'))) {
     throw bad("You can't switch off or demote your own owner account");
   }
@@ -148,6 +158,62 @@ r.get('/backup', requireRole('owner'), wrap(async (req) => {
   out.counts = Object.fromEntries(Object.entries(out.tables).map(([k, v]) => [k, v.length]));
   await audit(pool, req, 'backup', null, null, out.counts);
   return out;
+}));
+
+// ---------- Reset (owner) ----------
+// parts: stock | sales | customers | products | purchasing | transfers | stocktakes   (or 'everything')
+// Keeps staff, branches and settings. Needs the owner's password and the word RESET.
+const RESET_PARTS = ['stock', 'sales', 'customers', 'products', 'purchasing', 'transfers', 'stocktakes'];
+r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
+  const b = req.body || {};
+  if (b.confirm !== 'RESET') throw bad('Type RESET to confirm');
+  const me = (await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.user.userId])).rows[0];
+  if (!me || !(await bcrypt.compare(String(b.password || ''), me.password_hash))) throw bad('Your password is incorrect');
+  let parts = Array.isArray(b.parts) ? b.parts.filter((x) => RESET_PARTS.includes(x)) : [];
+  if (b.parts === 'everything' || (Array.isArray(b.parts) && b.parts.includes('everything'))) parts = [...RESET_PARTS];
+  if (!parts.length) throw bad('Choose what to reset');
+  // things that depend on each other
+  if (parts.includes('products')) parts.push('stock', 'sales', 'purchasing', 'transfers', 'stocktakes');
+  if (parts.includes('customers')) parts.push('sales');
+  parts = [...new Set(parts)];
+  const loc = Number(b.locationId) || null;
+  const done = {};
+  await tx(async (db) => {
+    const del = async (sql) => (await db.query(sql)).rowCount;
+    if (parts.includes('sales')) {
+      done.returns = await del('DELETE FROM return_lines') + await del('DELETE FROM returns');
+      done.payments = await del('DELETE FROM payments');
+      done.sales = await del('DELETE FROM sales_v2'); // lines cascade
+      await del('DELETE FROM expenses'); await del('DELETE FROM cash_sessions');
+      await del('DELETE FROM customer_ledger');
+      await db.query('UPDATE customers SET balance = 0, loyalty_points = 0, updated_at = now()');
+      await db.query("DELETE FROM stock_movements WHERE reason IN ('sale','void','return')");
+    }
+    if (parts.includes('customers')) done.customers = await del('DELETE FROM customers');
+    if (parts.includes('stocktakes')) done.stockTakes = await del('DELETE FROM stock_takes');
+    if (parts.includes('transfers')) done.transfers = await del('DELETE FROM transfers');
+    if (parts.includes('purchasing')) {
+      done.purchaseOrders = await del('DELETE FROM purchase_orders');
+      await db.query('UPDATE products SET supplier_id = NULL');
+      done.suppliers = await del('DELETE FROM suppliers');
+    }
+    if (parts.includes('products')) {
+      await del('DELETE FROM stock_movements'); await del('DELETE FROM stock');
+      done.products = await del('DELETE FROM products');
+    } else if (parts.includes('stock')) {
+      // keep the products, set the stock to zero (one branch or all) and record why
+      const rows = (await db.query('SELECT product_id, location_id, qty FROM stock WHERE qty <> 0 AND ($1::int IS NULL OR location_id = $1)', [loc])).rows;
+      for (const s of rows) {
+        await moveStock(db, { productId: s.product_id, locationId: s.location_id, change: -s.qty, reason: 'correction', note: 'Stock reset to zero', userId: req.user.userId });
+      }
+      done.stockZeroed = rows.length;
+    }
+    await audit(db, req, 'reset', null, null, { parts, locationId: loc, done });
+  });
+  // every device sees a new reset marker and reloads a fresh copy
+  await pool.query(`INSERT INTO settings (key, value, updated_at) VALUES ('lastReset', $1, now())
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [JSON.stringify(new Date().toISOString())]);
+  return { ok: true, parts, done };
 }));
 
 // ---------- Activity log ----------

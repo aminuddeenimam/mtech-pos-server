@@ -76,7 +76,14 @@ r.get('/customers/:id', wrap(async (req) => {
     `SELECT g.*, u.name AS user_name FROM customer_ledger g LEFT JOIN users u ON u.id = g.user_id
      WHERE g.customer_id = $1 ORDER BY g.timestamp, g.id`, [req.params.id]
   );
-  return { customer: rows[0], sales: sales.rows, payments: pays.rows, statement: ledger.rows };
+  const received = (await pool.query(
+    `SELECT COALESCE(SUM(amount) FILTER (WHERE kind IN ('sale','deposit')),0) AS at_sale,
+            COALESCE(SUM(amount) FILTER (WHERE kind = 'debt'),0) AS debt_payments,
+            COALESCE(SUM(amount) FILTER (WHERE kind = 'refund'),0) AS refunds,
+            COALESCE(SUM(amount),0) AS total, COUNT(*) FILTER (WHERE kind = 'debt')::int AS debt_payment_count
+     FROM payments WHERE customer_id = $1`, [req.params.id]
+  )).rows[0];
+  return { customer: rows[0], sales: sales.rows, payments: pays.rows, statement: ledger.rows, received };
 }));
 
 // One click: every unpaid invoice for this customer, with its items, ready to print as a statement
