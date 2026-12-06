@@ -384,3 +384,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
   timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(timestamp);
+
+-- Each branch's own selling price per item (incl. its mark-up). NULL = sell at the owner's price.
+-- Private to the branch: the owner and other branches never receive it.
+ALTER TABLE stock ADD COLUMN IF NOT EXISTS sell_price NUMERIC(14,2);

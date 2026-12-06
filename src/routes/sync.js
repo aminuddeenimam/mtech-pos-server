@@ -27,12 +27,15 @@ r.get('/sync/pull', wrap(async (req) => {
     pool.query('SELECT key, value FROM settings'),
     pool.query('SELECT id, name, role, location_id, active FROM users'),
   ]);
+  // A branch's selling prices are its own business: only that branch's staff receive them
+  const myLoc = req.user.role === 'owner' ? -1 : req.user.locationId;
+  stock.rows.forEach((row) => { if (row.location_id !== myLoc) delete row.sell_price; });
   if (req.user.role === 'viewer') {
     const biz = settings.rows.find((x) => x.key === 'business');
     return {
       serverTime, full,
       products: products.rows.map((p) => hideCost(req, p)),
-      stock: stock.rows.map(({ product_id, location_id, qty, shelf, updated_at }) => ({ product_id, location_id, qty, shelf, updated_at })),
+      stock: stock.rows.map(({ product_id, location_id, qty, shelf, sell_price, updated_at }) => ({ product_id, location_id, qty, shelf, sell_price, updated_at })),
       customers: [], suppliers: [], sales: [],
       locations: locations.rows.map(({ id, name, active }) => ({ id, name, active })),
       settings: biz ? { business: { name: biz.value.name, logo: biz.value.logo } } : {},

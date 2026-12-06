@@ -401,6 +401,35 @@ test('viewer: a shop member only sees selling price and availability, cannot cha
   assert.equal((await call('manager', 'PUT', `/users/${v.user.id}`, { role: 'manager' })).status, 403);
 });
 
+test('selling price per item: set by the branch manager, private to that branch, owner never sees it', async () => {
+  const stockOf = (pull, pid, loc) => pull.stock.find((x) => x.product_id === pid && x.location_id === loc);
+  // only a branch manager may set them
+  assert.equal((await call('owner', 'PUT', '/stock/sell-price', { productId: ids.a, price: 17000 })).status, 400);
+  assert.equal((await call('cashier', 'PUT', '/stock/sell-price', { productId: ids.a, price: 17000 })).status, 400);
+  assert.equal((await call('manager', 'PUT', '/stock/sell-price', { productId: ids.a, price: -5 })).status, 400);
+  await ok('manager', 'PUT', '/stock/sell-price', { productId: ids.a, price: 17000 });
+  // fill the empty ones with +10%, rounded up to ₦50 — the one already set stays
+  const f = await ok('manager', 'POST', '/stock/sell-prices/fill', { mode: 'percent', value: 10, roundTo: 50 });
+  assert.ok(f.count >= 1);
+  const mine = await ok('cashier', 'GET', '/sync/pull');
+  assert.equal(n(stockOf(mine, ids.a, 1).sell_price), 17000, 'kept the price set by hand');
+  assert.equal(n(stockOf(mine, ids.b, 1).sell_price), 1100, '₦1,000 + 10% = ₦1,100');
+  // owner and other branches do not receive branch 1's selling prices
+  const own = await ok('owner', 'GET', '/sync/pull');
+  assert.ok(own.stock.every((x) => x.sell_price === undefined), 'owner sees no selling prices');
+  const t2 = (await ok('owner', 'POST', '/users', { name: 'Musa', username: 'musa2', password: 'secret1', role: 'cashier', locationId: 2 }), (await call(null, 'POST', '/auth/login', { username: 'musa2', password: 'secret1' })).token);
+  tokens.other = t2;
+  const other = await ok('other', 'GET', '/sync/pull');
+  assert.equal((stockOf(other, ids.a, 1) || {}).sell_price, undefined, 'branch 2 cannot see branch 1 prices');
+  // fill "all" overwrites; clear removes
+  await ok('manager', 'POST', '/stock/sell-prices/fill', { mode: 'amount', value: 500, roundTo: 0, onlyEmpty: false });
+  const after = await ok('manager', 'GET', '/sync/pull');
+  const retailA = n((await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).retail_price);
+  assert.equal(n(stockOf(after, ids.a, 1).sell_price), retailA + 500, 'owner price + ₦500, overwriting the one set by hand');
+  await ok('manager', 'POST', '/stock/sell-prices/fill', { mode: 'clear' });
+  assert.equal(stockOf(await ok('manager', 'GET', '/sync/pull'), ids.a, 1).sell_price, null);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

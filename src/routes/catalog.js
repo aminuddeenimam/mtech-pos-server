@@ -174,6 +174,56 @@ r.post('/stock/adjust', wrap(async (req) => {
   });
 }));
 
+// ---- Branch selling prices (each branch's own price incl. its mark-up) ----
+// Set by the branch manager for their own branch only. The owner does not see or set them.
+function sellPriceBranch(req) {
+  if (req.user.role !== 'manager') throw bad('Selling prices are set by the branch manager');
+  return req.user.locationId;
+}
+r.put('/stock/sell-price', wrap(async (req) => {
+  const loc = sellPriceBranch(req);
+  const b = req.body || {};
+  const productId = Number(b.productId);
+  const price = b.price === null || b.price === '' || b.price === undefined ? null : money(b.price);
+  if (price !== null && !(price > 0)) throw bad('Enter a selling price above ₦0, or leave it empty to use the owner\'s price');
+  return tx(async (db) => {
+    const p = (await db.query('SELECT id FROM products WHERE id = $1 AND deleted_at IS NULL', [productId])).rows[0];
+    if (!p) throw bad('Product not found');
+    await db.query(`INSERT INTO stock (product_id, location_id, qty, sell_price) VALUES ($1, $2, 0, $3)
+      ON CONFLICT (product_id, location_id) DO UPDATE SET sell_price = EXCLUDED.sell_price, updated_at = now()`, [productId, loc, price]);
+    await audit(db, req, 'sell_price', 'product', productId, { locationId: loc, price });
+    return { ok: true, productId, sellPrice: price };
+  });
+}));
+// Fill many at once: owner's price + X% or + ₦X, rounded; only empty ones or all. Or clear them all.
+r.post('/stock/sell-prices/fill', wrap(async (req) => {
+  const loc = sellPriceBranch(req);
+  const b = req.body || {};
+  const mode = b.mode;
+  if (!['percent', 'amount', 'clear'].includes(mode)) throw bad('Choose percent, amount or clear');
+  const value = Number(b.value) || 0;
+  if (mode !== 'clear' && value < 0) throw bad('The mark-up cannot be negative');
+  const round = [0, 10, 50, 100, 500].includes(Number(b.roundTo)) ? Number(b.roundTo) : 50;
+  const onlyEmpty = b.onlyEmpty !== false;
+  return tx(async (db) => {
+    let n;
+    if (mode === 'clear') {
+      n = (await db.query('UPDATE stock SET sell_price = NULL, updated_at = now() WHERE location_id = $1 AND sell_price IS NOT NULL', [loc])).rowCount;
+    } else {
+      const raw = mode === 'percent' ? 'p.retail_price * (1 + $2::numeric / 100)' : 'p.retail_price + $2::numeric';
+      const priced = round ? `CEIL((${raw}) / ${round}) * ${round}` : `ROUND(${raw})`;
+      n = (await db.query(
+        `INSERT INTO stock (product_id, location_id, qty, sell_price)
+         SELECT p.id, $1, 0, ${priced} FROM products p
+         WHERE p.deleted_at IS NULL AND p.active AND p.retail_price > 0
+         ON CONFLICT (product_id, location_id) DO UPDATE SET sell_price = EXCLUDED.sell_price, updated_at = now()
+         WHERE ($3::boolean = false OR stock.sell_price IS NULL)`, [loc, value, onlyEmpty])).rowCount;
+    }
+    await audit(db, req, 'sell_price_fill', null, null, { locationId: loc, mode, value, round, onlyEmpty, count: n });
+    return { ok: true, count: n };
+  });
+}));
+
 // Weighted average cost across all branches (like QuickBooks' average cost)
 async function updateAverageCost(db, productId, addQty, unitCost) {
   const { rows } = await db.query(
