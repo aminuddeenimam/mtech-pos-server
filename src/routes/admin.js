@@ -211,11 +211,17 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       done.products = await del('DELETE FROM products');
     } else if (parts.includes('stock')) {
       // keep the products, set the stock to zero (one branch or all) and record why
-      const rows = (await db.query('SELECT product_id, location_id, qty FROM stock WHERE qty <> 0 AND ($1::int IS NULL OR location_id = $1)', [loc])).rows;
-      for (const s of rows) {
-        await moveStock(db, { productId: s.product_id, locationId: s.location_id, change: -s.qty, reason: 'correction', note: 'Stock reset to zero', userId: req.user.userId });
-      }
-      done.stockZeroed = rows.length;
+      // one statement for all items (row-by-row was too slow on the live database and timed out)
+      const r = await db.query(`
+        WITH old AS (
+          SELECT s.product_id, s.location_id, s.qty FROM stock s JOIN products p ON p.id = s.product_id
+          WHERE p.track_stock AND s.qty <> 0 AND ($1::int IS NULL OR s.location_id = $1) FOR UPDATE OF s),
+        upd AS (
+          UPDATE stock s SET qty = 0, updated_at = now() FROM old
+          WHERE s.product_id = old.product_id AND s.location_id = old.location_id RETURNING s.product_id)
+        INSERT INTO stock_movements (product_id, location_id, qty_change, qty_after, reason, note, user_id)
+        SELECT product_id, location_id, -qty, 0, 'correction', 'Stock reset to zero', $2 FROM old`, [loc, req.user.userId]);
+      done.stockZeroed = r.rowCount;
     }
     await audit(db, req, 'reset', null, null, { parts, locationId: loc, done });
   });
