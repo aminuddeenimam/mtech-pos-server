@@ -487,3 +487,16 @@ CREATE TABLE IF NOT EXISTS notification_reads (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   PRIMARY KEY (notification_id, user_id)
 );
+
+-- ===== Automatic backups (kept on the server, compressed) =====
+CREATE TABLE IF NOT EXISTS backups (
+  id SERIAL PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('daily','reset','manual')),
+  note TEXT DEFAULT '',
+  counts JSONB,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  data BYTEA NOT NULL,                 -- gzip of the same JSON as "Download backup"
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS backups_kind ON backups(kind, created_at DESC);

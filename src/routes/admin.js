@@ -1,3 +1,4 @@
+const zlib = require('zlib');
 // Sign-in, staff, branches, settings, activity log
 const express = require('express');
 const bcrypt = require('bcryptjs');
@@ -158,15 +159,52 @@ r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
 const BACKUP_TABLES = ['locations', 'users', 'settings', 'suppliers', 'products', 'stock', 'customers', 'customer_ledger',
   'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines', 'item_requests', 'item_request_lines', 'damaged_items', 'sale_edits',
   'stock_takes', 'stock_take_lines', 'cash_sessions', 'expenses', 'stock_movements'];
-r.get('/backup', requireRole('owner'), wrap(async (req) => {
+async function snapshot(db) {
   const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
   for (const t of BACKUP_TABLES) {
-    const { rows } = await pool.query(`SELECT * FROM ${t}`);
+    const { rows } = await db.query(`SELECT * FROM ${t}`);
     out.tables[t] = t === 'users' ? rows.map(({ password_hash, ...u }) => u) : rows; // eslint-disable-line no-unused-vars
   }
   out.counts = Object.fromEntries(Object.entries(out.tables).map(([k, v]) => [k, v.length]));
+  return out;
+}
+// Save a backup on the server (compressed). Daily ones: the newest 30 are kept; reset/manual ones: the newest 50.
+async function saveBackup(db, kind, note = '', userId = null) {
+  const snap = await snapshot(db);
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(snap)));
+  const { rows: [b] } = await db.query('INSERT INTO backups (kind, note, counts, bytes, data, user_id) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, created_at',
+    [kind, note, JSON.stringify(snap.counts), gz.length, gz, userId]);
+  await db.query(`DELETE FROM backups WHERE kind = $1 AND id NOT IN (SELECT id FROM backups WHERE kind = $1 ORDER BY id DESC LIMIT $2)`, [kind, kind === 'daily' ? 30 : 50]);
+  return b;
+}
+// Once a day (checked every hour while the server is awake)
+async function dailyBackup() {
+  const last = (await pool.query("SELECT created_at FROM backups WHERE kind = 'daily' ORDER BY id DESC LIMIT 1")).rows[0];
+  if (last && Date.now() - new Date(last.created_at).getTime() < 22 * 3600 * 1000) return null;
+  const has = (await pool.query('SELECT (SELECT COUNT(*) FROM products) + (SELECT COUNT(*) FROM sales_v2) + (SELECT COUNT(*) FROM customers) AS n')).rows[0];
+  if (!Number(has.n)) return null; // nothing to keep yet
+  return saveBackup(pool, 'daily', 'Automatic daily backup');
+}
+
+r.get('/backup', requireRole('owner'), wrap(async (req) => {
+  const out = await snapshot(pool);
   await audit(pool, req, 'backup', null, null, out.counts);
   return out;
+}));
+
+// Backups kept on the server
+r.get('/backups', requireRole('owner'), wrap(async () => {
+  const { rows } = await pool.query(`SELECT b.id, b.kind, b.note, b.counts, b.bytes, b.created_at, u.name AS user_name FROM backups b LEFT JOIN users u ON u.id = b.user_id ORDER BY b.id DESC LIMIT 100`);
+  return { backups: rows };
+}));
+r.get('/backups/:id', requireRole('owner'), wrap(async (req) => {
+  const b = (await pool.query('SELECT data FROM backups WHERE id = $1', [req.params.id])).rows[0];
+  if (!b) throw bad('Backup not found');
+  return JSON.parse(zlib.gunzipSync(b.data).toString('utf8'));
+}));
+r.post('/backups', requireRole('owner'), wrap(async (req) => {
+  const b = await saveBackup(pool, 'manual', String((req.body || {}).note || 'Saved by hand'), req.user.userId);
+  return { backup: b };
 }));
 
 // ---------- Reset (owner) ----------
@@ -187,6 +225,9 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
   parts = [...new Set(parts)];
   const loc = Number(b.locationId) || null;
   const done = {};
+  // automatic backup of everything, kept on the server, before anything is deleted
+  const saved = await saveBackup(pool, 'reset', `Before reset: ${parts.join(', ')}`, req.user.userId);
+  done.backupId = saved.id;
   await tx(async (db) => {
     const del = async (sql) => (await db.query(sql)).rowCount;
     if (parts.includes('sales')) {
@@ -247,3 +288,4 @@ r.get('/audit', requireRole('manager'), wrap(async (req) => {
 
 module.exports = r;
 module.exports.atLeast = atLeast;
+module.exports.dailyBackup = dailyBackup;

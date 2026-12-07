@@ -565,8 +565,21 @@ test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps 
   assert.ok(mjc.every((p) => p.qty === 0));
   const main = (await ok('owner', 'GET', '/products?locationId=1')).products;
   assert.ok(main.some((p) => p.qty > 0), 'other branches untouched');
+  const salesBefore = (await ok('owner', 'GET', '/sales')).sales.length;
   const r = await ok('owner', 'POST', '/admin/reset', { parts: ['sales'], confirm: 'RESET', password: 'newpass99' });
   assert.ok(r.done.sales > 0);
+  // an automatic backup was kept on the server before deleting, and it still has the sales
+  assert.ok(r.done.backupId, 'backup made before reset');
+  const list = (await ok('owner', 'GET', '/backups')).backups;
+  assert.ok(list.some((b) => b.id === r.done.backupId && b.kind === 'reset' && b.bytes > 0));
+  const bk = await ok('owner', 'GET', `/backups/${r.done.backupId}`);
+  assert.ok(bk.tables.sales_v2.length >= salesBefore && bk.tables.sales_v2.length > 0, 'backup holds the deleted sales');
+  assert.ok(bk.tables.users.every((u) => u.password_hash === undefined), 'no passwords in backups');
+  assert.equal((await call('manager', 'GET', '/backups')).status, 403);
+  // daily automatic backup: once per day
+  const { dailyBackup } = require('../src/routes/admin');
+  const d1 = await dailyBackup(); assert.ok(d1 && d1.id, 'first daily backup saved');
+  assert.equal(await dailyBackup(), null, 'not twice in the same day');
   assert.equal((await ok('owner', 'GET', '/sales')).sales.length, 0);
   assert.ok((await ok('owner', 'GET', '/customers')).customers.every((c) => Number(c.balance) === 0));
   assert.ok((await ok('owner', 'GET', '/products')).products.length > 0);
