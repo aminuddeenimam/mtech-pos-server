@@ -1,20 +1,36 @@
 name: Server check
-# Run by hand (Actions tab → Server check → Run): tests the live server from GitHub's computers.
+# Tests the live server from GitHub's computers and saves the result in server-check/result.txt (branch: server-check).
 on:
   workflow_dispatch: {}
   push:
     paths: ['.github/workflows/server-check.yml']
+permissions:
+  contents: write
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Health (allows up to 120 s for the free server to wake up)
+      - name: Test the server
         run: |
-          for i in 1 2 3; do
-            echo "--- try $i"; date -u
-            curl -sS -m 120 -o body.txt -w "HTTP %{http_code} in %{time_total}s (connect %{time_connect}s)\n" -D headers.txt https://mtech-pos-server.onrender.com/api/health || echo "curl failed"
-            head -c 400 body.txt; echo; grep -i "x-render\|server:\|rndr" headers.txt || true
-            sleep 10
-          done
-      - name: Sign-in route answers (no password, expect 400/401)
-        run: curl -sS -m 60 -X POST -H 'content-type: application/json' -H 'Origin: https://aminuddeenimam.github.io' -d '{}' -D - https://mtech-pos-server.onrender.com/api/auth/login | head -30 || true
+          {
+            echo "Checked at: $(date -u)"
+            for i in 1 2 3; do
+              echo "--- health try $i"
+              curl -sS -m 120 -o body.txt -w "HTTP %{http_code} in %{time_total}s (connect %{time_connect}s)\n" https://mtech-pos-server.onrender.com/api/health || echo "curl failed (exit $?)"
+              head -c 300 body.txt 2>/dev/null; echo
+              sleep 10
+            done
+            echo "--- sign-in route (no password, expect 400)"
+            curl -sS -m 90 -X POST -H "content-type: application/json" -H "Origin: https://aminuddeenimam.github.io" -d "{}" -D - https://mtech-pos-server.onrender.com/api/auth/login | head -20 || echo "curl failed"
+            echo
+            echo "--- DNS"
+            getent hosts mtech-pos-server.onrender.com || true
+          } > result.txt 2>&1
+          cat result.txt
+      - name: Save the result
+        run: |
+          git config user.name "server-check"; git config user.email "server-check@users.noreply.github.com"
+          git fetch origin server-check || true
+          git checkout -B server-check
+          mkdir -p server-check && mv result.txt server-check/result.txt
+          git add server-check/result.txt && git commit -m "Server check result" && git push -f origin server-check
