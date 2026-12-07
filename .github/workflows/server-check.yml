@@ -1,0 +1,17 @@
+name: Server check
+# Run by hand (Actions tab → Server check → Run): tests the live server from GitHub's computers.
+on: workflow_dispatch
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Health (allows up to 120 s for the free server to wake up)
+        run: |
+          for i in 1 2 3; do
+            echo "--- try $i"; date -u
+            curl -sS -m 120 -o body.txt -w "HTTP %{http_code} in %{time_total}s (connect %{time_connect}s)\n" -D headers.txt https://mtech-pos-server.onrender.com/api/health || echo "curl failed"
+            head -c 400 body.txt; echo; grep -i "x-render\|server:\|rndr" headers.txt || true
+            sleep 10
+          done
+      - name: Sign-in route answers (no password, expect 400/401)
+        run: curl -sS -m 60 -X POST -H 'content-type: application/json' -H 'Origin: https://aminuddeenimam.github.io' -d '{}' -D - https://mtech-pos-server.onrender.com/api/auth/login | head -30 || true
