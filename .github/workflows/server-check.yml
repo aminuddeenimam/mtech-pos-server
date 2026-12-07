@@ -1,38 +1,17 @@
 name: Server check
-# Tests the live server from GitHub's computers and saves the result in server-check/result.txt (branch: server-check).
+# Passes (green) only if the live server answers /api/health within 2 minutes (3 tries) — run it from the Actions tab.
 on:
   workflow_dispatch: {}
   push:
     paths: ['.github/workflows/server-check.yml']
-permissions:
-  contents: write
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - name: Test the server
+      - name: Server answers
         run: |
-          set +e +o pipefail
-          {
-            echo "Checked at: $(date -u)"
-            for i in 1 2 3; do
-              echo "--- health try $i"
-              curl -sS -m 120 -o body.txt -w "HTTP %{http_code} in %{time_total}s (connect %{time_connect}s)\n" https://mtech-pos-server.onrender.com/api/health || echo "curl failed (exit $?)"
-              head -c 300 body.txt 2>/dev/null; echo
-              sleep 10
-            done
-            echo "--- sign-in route (no password, expect 400)"
-            curl -sS -m 90 -X POST -H "content-type: application/json" -H "Origin: https://aminuddeenimam.github.io" -d "{}" -D - https://mtech-pos-server.onrender.com/api/auth/login | head -20 || echo "curl failed"
-            echo
-            echo "--- DNS"
-            getent hosts mtech-pos-server.onrender.com || true
-          } > result.txt 2>&1
-          cat result.txt
-      - name: Save the result
-        if: always()
-        run: |
-          git config user.name "server-check"; git config user.email "server-check@users.noreply.github.com"
-          git fetch origin server-check || true
-          git checkout -B server-check
-          mkdir -p server-check && mv result.txt server-check/result.txt
-          git add server-check/result.txt && git commit -m "Server check result" && git push -f origin server-check
+          for i in 1 2 3; do
+            if curl -fsS -m 120 https://mtech-pos-server.onrender.com/api/health; then echo; echo "OK on try $i"; exit 0; fi
+            echo "try $i failed"; sleep 15
+          done
+          exit 1
