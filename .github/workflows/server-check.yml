@@ -15,3 +15,10 @@ jobs:
             echo "try $i failed"; sleep 15
           done
           exit 1
+      - name: Security switched on
+        run: |
+          U=https://mtech-pos-server.onrender.com/api
+          curl -sSI -m 60 $U/health | grep -qi '^strict-transport-security' || { echo "security headers missing (old version still running?)"; exit 1; }
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' $U/health)" = 403 || { echo "other websites are not blocked"; exit 1; }
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer forged.token.here' $U/products)" = 401 || { echo "forged token not refused"; exit 1; }
+          echo "security checks passed"
