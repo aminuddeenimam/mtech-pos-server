@@ -438,3 +438,52 @@ CREATE TABLE IF NOT EXISTS damaged_items (
 );
 CREATE INDEX IF NOT EXISTS damaged_items_loc ON damaged_items(location_id, status);
 ALTER TABLE return_lines ADD COLUMN IF NOT EXISTS to_stock BOOLEAN NOT NULL DEFAULT true;
+
+-- ===== Item requests between branches, and notifications =====
+CREATE TABLE IF NOT EXISTS item_requests (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  request_no TEXT NOT NULL,
+  from_location_id INTEGER NOT NULL REFERENCES locations(id),   -- the branch that needs the items
+  to_location_id INTEGER NOT NULL REFERENCES locations(id),     -- the branch asked to send them
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','sent','declined','cancelled','received')),
+  note TEXT DEFAULT '',
+  response_note TEXT DEFAULT '',
+  transfer_id INTEGER REFERENCES transfers(id) ON DELETE SET NULL,
+  user_id INTEGER REFERENCES users(id),
+  responded_by INTEGER REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS item_request_lines (
+  id SERIAL PRIMARY KEY,
+  request_id INTEGER NOT NULL REFERENCES item_requests(id) ON DELETE CASCADE,
+  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  qty INTEGER NOT NULL CHECK (qty > 0)
+);
+CREATE INDEX IF NOT EXISTS item_requests_to ON item_requests(to_location_id, status);
+CREATE INDEX IF NOT EXISTS item_requests_from ON item_requests(from_location_id, status);
+
+-- level 'action' = someone at that branch must do something (red dot) until done_at is set;
+-- level 'info' = a message (blue dot) until read
+CREATE TABLE IF NOT EXISTS notifications (
+  id SERIAL PRIMARY KEY,
+  location_id INTEGER REFERENCES locations(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  level TEXT NOT NULL DEFAULT 'info' CHECK (level IN ('action','info')),
+  title TEXT NOT NULL,
+  body TEXT DEFAULT '',
+  link TEXT DEFAULT '',
+  ref_type TEXT DEFAULT '',
+  ref_id INTEGER,
+  actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  done_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS notifications_loc ON notifications(location_id, id DESC);
+CREATE TABLE IF NOT EXISTS notification_reads (
+  notification_id INTEGER NOT NULL REFERENCES notifications(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  PRIMARY KEY (notification_id, user_id)
+);

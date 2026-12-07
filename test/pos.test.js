@@ -502,6 +502,60 @@ test('after the sale: edit invoice, faulty swap, returns to stock or faulty list
   assert.equal((await call('cashier', 'POST', '/damaged', { productId: ids.b, qty: 1 })).status, 403);
 });
 
+test('item requests between branches, with red/blue notifications', async () => {
+  const q = async (pid, loc) => n((await pool.query('SELECT qty FROM stock WHERE product_id = $1 AND location_id = $2', [pid, loc])).rows[0]?.qty || 0);
+  const b1 = await q(ids.b, 1), b2 = await q(ids.b, 2);
+  const waiting = (await ok('other', 'GET', '/notifications')).counts.transfers; // transfers from earlier tests not yet received
+  // branch 2 asks branch 1 for 3 × b
+  assert.equal((await call('other', 'POST', '/requests', { toLocationId: 2, lines: [{ productId: ids.b, qty: 1 }] })).status, 400, 'cannot ask yourself');
+  const rq = (await ok('other', 'POST', '/requests', { clientId: 'rq1', toLocationId: 1, note: 'Customer waiting', lines: [{ productId: ids.b, qty: 3 }] })).request;
+  assert.equal(rq.status, 'open'); assert.equal(rq.lines[0].qty, 3);
+  let nm = await ok('manager', 'GET', '/notifications');
+  assert.equal(nm.counts.requests, 1, 'red dot at branch 1');
+  assert.match(nm.notifications[0].title, /asking for 3 items/);
+  assert.ok(nm.counts.unread >= 1);
+  // branch 2 cannot answer its own request; branch 1 cashier sends 2 of the 3
+  assert.equal((await call('other', 'POST', `/requests/${rq.id}/send`, {})).status, 404);
+  const sent = await ok('cashier', 'POST', `/requests/${rq.id}/send`, { clientId: 'rqs1', lines: [{ productId: ids.b, qty: 2 }], note: 'Only 2 left' });
+  assert.equal(sent.request.status, 'sent'); assert.equal(sent.transfer.lines[0].qty, 2);
+  assert.equal(await q(ids.b, 1), b1 - 2);
+  assert.equal((await ok('manager', 'GET', '/notifications')).counts.requests, 0, 'red dot cleared once answered');
+  let no = await ok('other', 'GET', '/notifications');
+  assert.equal(no.counts.transfers, waiting + 1, 'branch 2 has a transfer to receive');
+  assert.match(no.notifications[0].title, /sent you 2 items/);
+  // branch 2 receives: request done, branch 1 told
+  await ok('other', 'POST', `/transfers/${sent.transfer.id}/receive`);
+  assert.equal(await q(ids.b, 2), b2 + 2);
+  assert.equal((await ok('other', 'GET', `/requests/${rq.id}`)).request.status, 'received');
+  assert.equal((await ok('other', 'GET', '/notifications')).counts.transfers, waiting);
+  assert.match((await ok('manager', 'GET', '/notifications')).notifications[0].title, /received/);
+  // decline with a reason
+  const rq2 = (await ok('other', 'POST', '/requests', { toLocationId: 1, lines: [{ productId: ids.a, qty: 1 }] })).request;
+  await ok('manager', 'POST', `/requests/${rq2.id}/decline`, { note: 'We have none' });
+  no = await ok('other', 'GET', '/notifications');
+  assert.match(no.notifications[0].title, /cannot send/); assert.equal(no.notifications[0].body, 'We have none');
+  assert.equal((await call('manager', 'POST', `/requests/${rq2.id}/send`, {})).status, 400, 'already declined');
+  // cancel by the asking branch only
+  const rq3 = (await ok('other', 'POST', '/requests', { toLocationId: 1, lines: [{ productId: ids.a, qty: 1 }] })).request;
+  assert.equal((await call('manager', 'POST', `/requests/${rq3.id}/cancel`)).status, 404);
+  await ok('other', 'POST', `/requests/${rq3.id}/cancel`);
+  assert.equal((await ok('manager', 'GET', '/notifications')).counts.requests, 0);
+  // lists
+  const inc = (await ok('manager', 'GET', '/requests?box=incoming')).requests; const out = (await ok('other', 'GET', '/requests?box=outgoing')).requests;
+  assert.equal(inc.length, 3); assert.equal(out.length, 3); assert.ok(inc[0].summary.includes('×'));
+  // a plain transfer also notifies the receiving branch; cancelling tells them nothing is coming
+  const t = (await ok('manager', 'POST', '/transfers', { toLocationId: 2, lines: [{ productId: ids.b, qty: 1 }] })).transfer;
+  assert.equal((await ok('other', 'GET', '/notifications')).counts.transfers, waiting + 1);
+  await ok('manager', 'POST', `/transfers/${t.id}/cancel`);
+  no = await ok('other', 'GET', '/notifications');
+  assert.equal(no.counts.transfers, waiting); assert.match(no.notifications[0].title, /cancelled/);
+  // read all → blue dot gone; owner sees every branch
+  await ok('other', 'POST', '/notifications/read', { all: true });
+  assert.equal((await ok('other', 'GET', '/notifications')).counts.unread, 0);
+  assert.ok((await ok('manager', 'GET', '/notifications')).counts.unread > 0, 'reads are per person');
+  assert.ok((await ok('owner', 'GET', '/notifications')).notifications.length >= 6);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

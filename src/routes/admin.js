@@ -156,7 +156,7 @@ r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
 // ---------- Full backup (owner) ----------
 // Everything in one JSON file, so the business never depends on a single database again.
 const BACKUP_TABLES = ['locations', 'users', 'settings', 'suppliers', 'products', 'stock', 'customers', 'customer_ledger',
-  'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines',
+  'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines', 'item_requests', 'item_request_lines', 'damaged_items', 'sale_edits',
   'stock_takes', 'stock_take_lines', 'cash_sessions', 'expenses', 'stock_movements'];
 r.get('/backup', requireRole('owner'), wrap(async (req) => {
   const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
@@ -201,7 +201,7 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
     }
     if (parts.includes('customers')) done.customers = await del('DELETE FROM customers');
     if (parts.includes('stocktakes')) done.stockTakes = await del('DELETE FROM stock_takes');
-    if (parts.includes('transfers')) done.transfers = await del('DELETE FROM transfers');
+    if (parts.includes('transfers')) { await del('DELETE FROM item_requests'); await del("DELETE FROM notifications WHERE ref_type IN ('transfer','request')"); done.transfers = await del('DELETE FROM transfers'); }
     if (parts.includes('purchasing')) {
       done.purchaseOrders = await del('DELETE FROM purchase_orders');
       await db.query('UPDATE products SET supplier_id = NULL');

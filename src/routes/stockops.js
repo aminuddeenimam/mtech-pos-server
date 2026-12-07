@@ -1,6 +1,6 @@
 // Purchase orders, branch transfers, stock take (physical count vs. system)
 const express = require('express');
-const { pool, tx, wrap, bad, notFound, forbidden, requireRole, branchOf, money, int, audit, moveStock, docNo } = require('../lib');
+const { pool, tx, wrap, bad, notFound, forbidden, requireRole, branchOf, money, int, audit, moveStock, docNo, notify, doneNotify } = require('../lib');
 const { resolveId, updateAverageCost } = require('./catalog');
 
 const r = express.Router();
@@ -152,33 +152,40 @@ r.get('/transfers/:id', wrap(async (req) => {
 }));
 
 // Send stock to another branch. body: { clientId, locationId (from), toLocationId, lines: [{ productId, qty }], note }
-r.post('/transfers', wrap(async (req) => {
-  const from = branchOf(req);
-  const b = req.body || {};
-  const to = Number(b.toLocationId);
+// Create a transfer (also used when a branch sends the items another branch requested)
+async function createTransfer(db, req, { from, to, lines, note, priceMode, clientId, requestNo }) {
   if (!to || to === from) throw bad('Choose a different branch to send to');
-  if (!Array.isArray(b.lines) || !b.lines.length) throw bad('Add at least one item');
-  return tx(async (db) => {
-    if (b.clientId) {
-      const dup = await db.query('SELECT id FROM transfers WHERE client_id = $1', [b.clientId]);
-      if (dup.rows[0]) return { transfer: await loadTransfer(db, dup.rows[0].id) };
-    }
-    const { rows: [t] } = await db.query(
-      'INSERT INTO transfers (client_id, transfer_no, from_location_id, to_location_id, user_id, note, price_mode) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id',
-      [b.clientId || null, docNo('TR', b.clientId), from, to, req.user.userId, b.note || '', b.priceMode === 'selling' ? 'selling' : 'owner']
-    );
-    for (const l of b.lines) {
-      const productId = await resolveId(db, 'products', l.productId, l.productClientId);
-      const p = productId && (await db.query('SELECT name, retail_price FROM products WHERE id = $1', [productId])).rows[0];
-      const qty = int(l.qty);
-      if (!p || qty <= 0) continue;
-      const price = l.unitPrice != null && l.unitPrice !== '' ? money(l.unitPrice) : Number(p.retail_price);
-      await db.query('INSERT INTO transfer_lines (transfer_id, product_id, name, qty, unit_price) VALUES ($1,$2,$3,$4,$5)', [t.id, productId, p.name, qty, price]);
-      await moveStock(db, { productId, locationId: from, change: -qty, reason: 'transfer_out', refType: 'transfer', refId: t.id, userId: req.user.userId });
-    }
-    await audit(db, req, 'send', 'transfer', t.id, { to });
-    return { transfer: await loadTransfer(db, t.id) };
-  });
+  if (!Array.isArray(lines) || !lines.length) throw bad('Add at least one item');
+  if (clientId) {
+    const dup = await db.query('SELECT id FROM transfers WHERE client_id = $1', [clientId]);
+    if (dup.rows[0]) return loadTransfer(db, dup.rows[0].id);
+  }
+  const { rows: [t] } = await db.query(
+    'INSERT INTO transfers (client_id, transfer_no, from_location_id, to_location_id, user_id, note, price_mode) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, transfer_no',
+    [clientId || null, docNo('TR', clientId), from, to, req.user.userId, note || '', priceMode === 'selling' ? 'selling' : 'owner']
+  );
+  let units = 0;
+  for (const l of lines) {
+    const productId = await resolveId(db, 'products', l.productId, l.productClientId);
+    const p = productId && (await db.query('SELECT name, retail_price FROM products WHERE id = $1', [productId])).rows[0];
+    const qty = int(l.qty);
+    if (!p || qty <= 0) continue;
+    const price = l.unitPrice != null && l.unitPrice !== '' ? money(l.unitPrice) : Number(p.retail_price);
+    await db.query('INSERT INTO transfer_lines (transfer_id, product_id, name, qty, unit_price) VALUES ($1,$2,$3,$4,$5)', [t.id, productId, p.name, qty, price]);
+    await moveStock(db, { productId, locationId: from, change: -qty, reason: 'transfer_out', refType: 'transfer', refId: t.id, userId: req.user.userId });
+    units += qty;
+  }
+  if (!units) throw bad('Add at least one item');
+  const fromName = (await db.query('SELECT name FROM locations WHERE id = $1', [from])).rows[0].name;
+  await notify(db, { locationId: to, kind: 'transfer_in', level: 'action', title: `${fromName} sent you ${units} item${units === 1 ? '' : 's'}`,
+    body: `${t.transfer_no}${requestNo ? ` — for your request ${requestNo}` : ''}. Confirm when they arrive.`, link: `#/transfers?id=${t.id}`, refType: 'transfer', refId: t.id, actorId: req.user.userId });
+  await audit(db, req, 'send', 'transfer', t.id, { to });
+  return loadTransfer(db, t.id);
+}
+
+r.post('/transfers', wrap(async (req) => {
+  const b = req.body || {};
+  return tx(async (db) => ({ transfer: await createTransfer(db, req, { from: branchOf(req), to: Number(b.toLocationId), lines: b.lines, note: b.note, priceMode: b.priceMode, clientId: b.clientId }) }));
 }));
 
 r.post('/transfers/:id/receive', wrap(async (req) => {
@@ -191,6 +198,11 @@ r.post('/transfers/:id/receive', wrap(async (req) => {
       await moveStock(db, { productId: l.product_id, locationId: t.to_location_id, change: l.qty, reason: 'transfer_in', refType: 'transfer', refId: t.id, userId: req.user.userId });
     }
     await db.query("UPDATE transfers SET status = 'received', received_by = $1, received_at = now(), updated_at = now() WHERE id = $2", [req.user.userId, t.id]);
+    await doneNotify(db, 'transfer', t.id);
+    const units = t.lines.reduce((a, l) => a + Number(l.qty), 0);
+    await notify(db, { locationId: t.from_location_id, kind: 'transfer_received', title: `${t.to_name || 'The branch'} received ${t.transfer_no}`, body: `${units} item${units === 1 ? '' : 's'} arrived.`, link: `#/transfers?id=${t.id}`, refType: 'transfer', refId: t.id, actorId: req.user.userId });
+    const rq = (await db.query("UPDATE item_requests SET status = 'received', updated_at = now() WHERE transfer_id = $1 AND status = 'sent' RETURNING id", [t.id])).rows[0];
+    if (rq) await doneNotify(db, 'request', rq.id);
     await audit(db, req, 'receive', 'transfer', t.id);
     return { transfer: await loadTransfer(db, t.id) };
   });
@@ -205,6 +217,9 @@ r.post('/transfers/:id/cancel', wrap(async (req) => {
       await moveStock(db, { productId: l.product_id, locationId: t.from_location_id, change: l.qty, reason: 'correction', note: 'Transfer cancelled', refType: 'transfer', refId: t.id, userId: req.user.userId });
     }
     await db.query("UPDATE transfers SET status = 'cancelled', updated_at = now() WHERE id = $1", [t.id]);
+    await doneNotify(db, 'transfer', t.id);
+    await notify(db, { locationId: t.to_location_id, kind: 'transfer_cancelled', title: `${t.transfer_no} was cancelled`, body: `${t.from_name || 'The sending branch'} cancelled this transfer — nothing is coming.`, link: `#/transfers?id=${t.id}`, refType: 'transfer', refId: t.id, actorId: req.user.userId });
+    await db.query("UPDATE item_requests SET status = 'open', transfer_id = NULL, updated_at = now() WHERE transfer_id = $1", [t.id]);
     return { transfer: await loadTransfer(db, t.id) };
   });
 }));
@@ -362,3 +377,4 @@ r.post('/stock-takes/:id/cancel', M, wrap(async (req) => {
 
 module.exports = r;
 module.exports.loadTake = loadTake;
+module.exports.createTransfer = createTransfer;

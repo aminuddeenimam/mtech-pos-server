@@ -119,3 +119,19 @@ async function getSetting(db, key) {
 }
 
 module.exports = { pool, HttpError, bad, forbidden, notFound, tx, wrap, requireRole, atLeast, branchOf, money, int, audit, moveStock, docNo, getSetting, adjustBalance };
+
+// ---- Notifications to a branch (red dot = action needed, blue dot = message) ----
+async function notify(db, { locationId, kind, level = 'info', title, body = '', link = '', refType = '', refId = null, actorId = null }) {
+  if (!locationId) return;
+  await db.query(
+    `INSERT INTO notifications (location_id, kind, level, title, body, link, ref_type, ref_id, actor_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+    [locationId, kind, level, title, body, link, refType, refId, actorId]
+  );
+}
+// An action has been dealt with (e.g. transfer received, request answered): clear its red dot
+async function doneNotify(db, refType, refId, kind) {
+  await db.query(`UPDATE notifications SET done_at = now() WHERE ref_type = $1 AND ref_id = $2 AND level = 'action' AND done_at IS NULL ${kind ? 'AND kind = $3' : ''}`,
+    kind ? [refType, refId, kind] : [refType, refId]);
+}
+module.exports.notify = notify;
+module.exports.doneNotify = doneNotify;
