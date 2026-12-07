@@ -258,6 +258,10 @@ r.post('/sales/:id/returns', wrap(async (req) => {
     }
     const sale = await saleForBranch(db, req, req.params.id);
     if (sale.status !== 'completed') throw bad('Only completed sales can have returns');
+    const days = Number(salesCfg.returnDays || 0);
+    if (days > 0 && !atLeast(req, 'manager') && Date.now() - new Date(sale.timestamp).getTime() > days * 86400000) {
+      throw forbidden(`This sale is older than ${days} days (the return limit). Ask a manager.`);
+    }
     const byId = Object.fromEntries(sale.lines.map((l) => [l.id, l]));
     let amount = 0;
     const lines = [];
@@ -268,7 +272,7 @@ r.post('/sales/:id/returns', wrap(async (req) => {
       if (qty > l.qty - l.returned_qty) throw bad(`Only ${l.qty - l.returned_qty} of ${l.name} can still be returned`);
       const lineAmt = money((Number(l.line_total) / l.qty) * qty);
       amount += lineAmt;
-      lines.push({ l, qty, lineAmt });
+      lines.push({ l, qty, lineAmt, toStock: rl.toStock !== undefined ? rl.toStock !== false : b.restock !== false });
     }
     if (!lines.length) throw bad('Choose what is being returned');
     amount = money(amount);
@@ -277,13 +281,16 @@ r.post('/sales/:id/returns', wrap(async (req) => {
     const { rows: [ret] } = await db.query(
       `INSERT INTO returns (client_id, return_no, sale_id, location_id, user_id, customer_id, amount, refund_method, restock, reason)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-      [b.clientId || null, docNo('RT', b.clientId), sale.id, sale.location_id, req.user.userId, sale.customer_id, amount, b.refundMethod, b.restock !== false, b.reason || '']
+      [b.clientId || null, docNo('RT', b.clientId), sale.id, sale.location_id, req.user.userId, sale.customer_id, amount, b.refundMethod, lines.every((x) => x.toStock), b.reason || '']
     );
-    for (const { l, qty, lineAmt } of lines) {
-      await db.query('INSERT INTO return_lines (return_id, sale_line_id, product_id, qty, amount) VALUES ($1,$2,$3,$4,$5)', [ret.id, l.id, l.product_id, qty, lineAmt]);
+    for (const { l, qty, lineAmt, toStock } of lines) {
+      await db.query('INSERT INTO return_lines (return_id, sale_line_id, product_id, qty, amount, to_stock) VALUES ($1,$2,$3,$4,$5,$6)', [ret.id, l.id, l.product_id, qty, lineAmt, toStock]);
       await db.query('UPDATE sale_lines_v2 SET returned_qty = returned_qty + $1 WHERE id = $2', [qty, l.id]);
-      if (l.product_id && b.restock !== false) {
+      if (l.product_id && toStock) {
         await moveStock(db, { productId: l.product_id, locationId: sale.location_id, change: qty, reason: 'return', refType: 'return', refId: ret.id, userId: req.user.userId });
+      } else if (!toStock) { // faulty: kept on the faulty list, not sellable
+        await db.query(`INSERT INTO damaged_items (location_id, product_id, name, qty, cost_price, source, ref, sale_id, reason, user_id)
+          VALUES ($1,$2,$3,$4,$5,'return',$6,$7,$8,$9)`, [sale.location_id, l.product_id, l.name, qty, l.cost_price, sale.receipt_no, sale.id, b.reason || '', req.user.userId]);
       }
     }
     // Money: first wipe any unpaid balance on this sale, then refund the rest
@@ -315,3 +322,5 @@ r.post('/sales/:id/returns', wrap(async (req) => {
 module.exports = r;
 module.exports.openSessionId = openSessionId;
 module.exports.loadSale = loadSale;
+module.exports.saleForBranch = saleForBranch;
+module.exports.stripCost = stripCost;

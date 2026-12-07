@@ -430,6 +430,78 @@ test('selling price per item: set by the branch manager, private to that branch,
   assert.equal(stockOf(await ok('manager', 'GET', '/sync/pull'), ids.a, 1).sell_price, null);
 });
 
+test('after the sale: edit invoice, faulty swap, returns to stock or faulty list, invoice history', async () => {
+  const q = async (pid) => n((await pool.query('SELECT qty FROM stock WHERE product_id = $1 AND location_id = 1', [pid])).rows[0]?.qty || 0);
+  const bal = async (cid) => n((await pool.query('SELECT balance FROM customers WHERE id = $1', [cid])).rows[0].balance);
+  const k = await ok('cashier', 'POST', '/customers', { clientId: 'ck', name: 'Kabir Edit', phone: '0800' });
+  const cid = k.customer.id;
+  const a0 = await q(ids.a), b0 = await q(ids.b);
+  const s = (await ok('cashier', 'POST', '/sales', { clientId: 'ed1', customerId: cid,
+    lines: [{ productId: ids.a, qty: 1, unitPrice: 15000 }, { productId: ids.b, qty: 2, unitPrice: 1000 }], payments: [{ method: 'cash', amount: 10000 }] })).sale;
+  assert.equal(n(s.balance_due), 7000); assert.equal(await bal(cid), 7000);
+  const la = s.lines.find((l) => l.product_id === ids.a), lb = s.lines.find((l) => l.product_id === ids.b);
+
+  // cashiers cannot edit; a reason is required
+  assert.equal((await call('cashier', 'POST', `/sales/${s.id}/edit`, { reason: 'x', lines: [{ id: la.id, qty: 1, unitPrice: 15000 }] })).status, 403);
+  assert.equal((await call('manager', 'POST', `/sales/${s.id}/edit`, { lines: [{ id: la.id, qty: 1, unitPrice: 15000 }] })).status, 400);
+
+  // 1) one of the two b's came back faulty: total 17,000 -> 16,000, the debt drops by 1,000, the faulty one is not restocked
+  let e = await ok('manager', 'POST', `/sales/${s.id}/edit`, { clientId: 'e1', reason: 'Customer returned one faulty part',
+    lines: [{ id: la.id, productId: ids.a, qty: 1, unitPrice: 15000 }, { id: lb.id, productId: ids.b, qty: 1, unitPrice: 1000 }], faulty: [{ productId: ids.b, qty: 1 }] });
+  assert.equal(e.difference, -1000); assert.equal(n(e.sale.total), 16000); assert.equal(n(e.sale.balance_due), 6000);
+  assert.equal(await bal(cid), 6000);
+  assert.equal(await q(ids.b), b0 - 2, 'faulty item did not go back to stock');
+  // same clientId again does nothing
+  await ok('manager', 'POST', `/sales/${s.id}/edit`, { clientId: 'e1', reason: 'again', lines: [{ id: la.id, qty: 9, unitPrice: 1 }] });
+  assert.equal(n((await ok('manager', 'GET', `/sales/${s.id}`)).sale.total), 16000);
+
+  // 2) customer takes one more a, pays the difference in cash
+  assert.equal((await call('manager', 'POST', `/sales/${s.id}/edit`, { reason: 'one more', lines: [{ id: la.id, qty: 2, unitPrice: 15000 }, { id: lb.id, qty: 1, unitPrice: 1000 }] })).status, 400, 'must say how the difference is paid');
+  e = await ok('manager', 'POST', `/sales/${s.id}/edit`, { clientId: 'e2', reason: 'Took one more', settle: { method: 'cash' },
+    lines: [{ id: la.id, qty: 2, unitPrice: 15000 }, { id: lb.id, qty: 1, unitPrice: 1000 }] });
+  assert.equal(n(e.sale.total), 31000); assert.equal(n(e.sale.paid), 25000); assert.equal(n(e.sale.balance_due), 6000);
+  assert.equal(await q(ids.a), a0 - 2);
+  assert.equal(e.sale.edit_count, 2);
+
+  // 3) exchange: swap b for the service item, lower total refunded to their account (store credit)
+  e = await ok('manager', 'POST', `/sales/${s.id}/edit`, { clientId: 'e3', reason: 'Exchange', refund: { method: 'account' },
+    lines: [{ id: la.id, qty: 2, unitPrice: 15000 }, { productId: ids.svc, qty: 1, unitPrice: 0 }] });
+  assert.equal(n(e.sale.total), 30000); assert.equal(await bal(cid), 5000, 'debt reduced by the 1,000 difference');
+  assert.equal(await q(ids.b), b0 - 1, 'exchanged b went back to stock');
+
+  // 4) warranty swap of a faulty a: one more a leaves stock, no money moves
+  const la2 = e.sale.lines.find((l) => l.product_id === ids.a);
+  const r1 = await ok('manager', 'POST', `/sales/${s.id}/replace`, { clientId: 'rp1', reason: 'Screen not working', lines: [{ saleLineId: la2.id, qty: 1 }] });
+  assert.equal(n(r1.sale.total), 30000); assert.equal(await q(ids.a), a0 - 3);
+
+  // 5) return one a as faulty for cash; afterwards the invoice can no longer be edited
+  const ret = await ok('manager', 'POST', `/sales/${s.id}/returns`, { clientId: 'rf1', refundMethod: 'cash', reason: 'Faulty', lines: [{ saleLineId: la2.id, qty: 1, toStock: false }] });
+  assert.equal(await q(ids.a), a0 - 3, 'faulty return not restocked');
+  assert.equal((await call('manager', 'POST', `/sales/${s.id}/edit`, { reason: 'x', settle: { method: 'cash' }, lines: [{ id: la2.id, qty: 2, unitPrice: 15000 }] })).status, 400);
+  assert.ok(ret.amount > 0);
+
+  // history shows 3 edits + 1 swap + 1 return
+  const h = await ok('manager', 'GET', `/sales/${s.id}/history`);
+  assert.equal(h.edits.length, 4); assert.equal(h.returns.length, 1);
+  assert.equal(h.edits[0].before.total, 17000); assert.equal(h.edits[0].after.total, 16000);
+
+  // faulty list: 1 b (edit) + 1 a (swap) + 1 a (return)
+  const d = (await ok('manager', 'GET', '/damaged?status=held')).items.filter((x) => x.sale_id === s.id);
+  assert.equal(d.length, 3); assert.deepEqual(d.map((x) => x.source).sort(), ['edit', 'replace', 'return']);
+  const cashierView = (await ok('cashier', 'GET', '/damaged')).items;
+  assert.ok(cashierView.every((x) => x.cost_price === undefined));
+  // repaired -> back to stock
+  const swap = d.find((x) => x.source === 'replace');
+  await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'repaired', note: 'fixed' });
+  assert.equal(await q(ids.a), a0 - 2);
+  assert.equal((await call('manager', 'PUT', `/damaged/${swap.id}`, { status: 'repaired' })).status, 400, 'cannot restock twice');
+  await ok('manager', 'PUT', `/damaged/${d.find((x) => x.source === 'edit').id}`, { status: 'supplier', note: 'sent back to supplier' });
+  // broke in the shop
+  await ok('manager', 'POST', '/damaged', { productId: ids.b, qty: 1, reason: 'Dropped' });
+  assert.equal(await q(ids.b), b0 - 2);
+  assert.equal((await call('cashier', 'POST', '/damaged', { productId: ids.b, qty: 1 })).status, 403);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

@@ -388,3 +388,53 @@ CREATE INDEX IF NOT EXISTS idx_audit_time ON audit_log(timestamp);
 -- Each branch's own selling price per item (incl. its mark-up). NULL = sell at the owner's price.
 -- Private to the branch: the owner and other branches never receive it.
 ALTER TABLE stock ADD COLUMN IF NOT EXISTS sell_price NUMERIC(14,2);
+
+-- ===== Invoice edits, faulty items =====
+-- new stock movement / ledger reasons
+ALTER TABLE stock_movements DROP CONSTRAINT IF EXISTS stock_movements_reason_check;
+ALTER TABLE stock_movements ADD CONSTRAINT stock_movements_reason_check CHECK (reason IN
+  ('opening','sale','void','return','receive','transfer_out','transfer_in','count','damage','correction','restock','edit','replace','repaired'));
+ALTER TABLE customer_ledger DROP CONSTRAINT IF EXISTS customer_ledger_type_check;
+ALTER TABLE customer_ledger ADD CONSTRAINT customer_ledger_type_check CHECK (type IN ('credit_sale','payment','return','void','adjustment','edit'));
+
+ALTER TABLE sales_v2 ADD COLUMN IF NOT EXISTS edit_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sales_v2 ADD COLUMN IF NOT EXISTS edited_at TIMESTAMPTZ;
+
+-- History of every change made to an invoice after the sale (edit / faulty swap)
+CREATE TABLE IF NOT EXISTS sale_edits (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  sale_id INTEGER NOT NULL REFERENCES sales_v2(id) ON DELETE CASCADE,
+  location_id INTEGER REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  kind TEXT NOT NULL DEFAULT 'edit' CHECK (kind IN ('edit','replace')),
+  reason TEXT DEFAULT '',
+  before JSONB,
+  after JSONB,
+  difference NUMERIC(14,2) NOT NULL DEFAULT 0,       -- + collected from customer, − given back
+  settle_method TEXT DEFAULT '',
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sale_edits_sale ON sale_edits(sale_id);
+
+-- Faulty / damaged items that came back (returns, edits, warranty swaps) or broke in the shop.
+-- Kept out of sellable stock until sent back to the supplier, written off, or repaired (back to stock).
+CREATE TABLE IF NOT EXISTS damaged_items (
+  id SERIAL PRIMARY KEY,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+  name TEXT NOT NULL,
+  qty INTEGER NOT NULL CHECK (qty > 0),
+  cost_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  source TEXT NOT NULL CHECK (source IN ('return','edit','replace','shop')),
+  ref TEXT DEFAULT '',
+  sale_id INTEGER REFERENCES sales_v2(id) ON DELETE SET NULL,
+  reason TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'held' CHECK (status IN ('held','supplier','written_off','repaired')),
+  status_note TEXT DEFAULT '',
+  user_id INTEGER REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS damaged_items_loc ON damaged_items(location_id, status);
+ALTER TABLE return_lines ADD COLUMN IF NOT EXISTS to_stock BOOLEAN NOT NULL DEFAULT true;

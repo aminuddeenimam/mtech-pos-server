@@ -196,7 +196,8 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       await del('DELETE FROM expenses'); await del('DELETE FROM cash_sessions');
       await del('DELETE FROM customer_ledger');
       await db.query('UPDATE customers SET balance = 0, loyalty_points = 0, updated_at = now()');
-      await db.query("DELETE FROM stock_movements WHERE reason IN ('sale','void','return')");
+      await db.query("DELETE FROM stock_movements WHERE reason IN ('sale','void','return','edit','replace')");
+      await del('DELETE FROM damaged_items WHERE sale_id IS NOT NULL');
     }
     if (parts.includes('customers')) done.customers = await del('DELETE FROM customers');
     if (parts.includes('stocktakes')) done.stockTakes = await del('DELETE FROM stock_takes');
@@ -207,6 +208,7 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       done.suppliers = await del('DELETE FROM suppliers');
     }
     if (parts.includes('products')) {
+      await del('DELETE FROM damaged_items');
       await del('DELETE FROM stock_movements'); await del('DELETE FROM stock');
       done.products = await del('DELETE FROM products');
     } else if (parts.includes('stock')) {

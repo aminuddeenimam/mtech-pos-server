@@ -12,6 +12,7 @@ app.get('/api/health', (req, res) => res.json({ ok: true, version: 2 }));
 app.use('/api', require('./routes/admin')); // login is public; everything after it needs a token
 app.use('/api', require('./routes/catalog'));
 app.use('/api', require('./routes/sales'));
+app.use('/api', require('./routes/aftersale')); // edit invoice, faulty swap, faulty items
 app.use('/api', require('./routes/customers'));
 app.use('/api', require('./routes/till'));
 app.use('/api', require('./routes/reports'));
