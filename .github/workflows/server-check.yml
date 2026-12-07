@@ -12,6 +12,7 @@ jobs:
     steps:
       - name: Test the server
         run: |
+          set +e +o pipefail
           {
             echo "Checked at: $(date -u)"
             for i in 1 2 3; do
@@ -28,6 +29,7 @@ jobs:
           } > result.txt 2>&1
           cat result.txt
       - name: Save the result
+        if: always()
         run: |
           git config user.name "server-check"; git config user.email "server-check@users.noreply.github.com"
           git fetch origin server-check || true
