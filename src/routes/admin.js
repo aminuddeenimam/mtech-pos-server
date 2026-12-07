@@ -2,7 +2,7 @@ const zlib = require('zlib');
 // Sign-in, staff, branches, settings, activity log
 const express = require('express');
 const bcrypt = require('bcryptjs');
-const { signToken, authMiddleware } = require('../auth');
+const { createSession, revokeSessions, authMiddleware, passwordProblem, clientIp, BCRYPT_COST } = require('../auth');
 const { pool, tx, wrap, bad, notFound, forbidden, requireRole, atLeast, audit, HttpError, moveStock } = require('../lib');
 
 const r = express.Router();
@@ -10,19 +10,49 @@ const r = express.Router();
 const publicUser = (u) => ({
   id: u.id, name: u.name, username: u.username, role: u.role,
   locationId: u.location_id, phone: u.phone || '', commissionRate: Number(u.commission_rate || 0), active: u.active,
+  mustChangePassword: Boolean(u.must_change_password),
 });
+
+// ---------- Sign-in, with protection against password guessing ----------
+// 5 wrong tries for a username from one device/network → 15 minutes wait; 20 wrong tries from one network → 15 minutes;
+// 30 wrong tries on one account from anywhere in an hour → 30 minutes. Every try is recorded.
+const DUMMY_HASH = bcrypt.hashSync('not-a-real-password-' + Math.random(), 10);
+async function tooManyTries(username, ip) {
+  const { rows: [c] } = await pool.query(
+    `SELECT COUNT(*) FILTER (WHERE username = $1 AND ip = $2 AND at > now() - interval '15 minutes')::int AS pair,
+            COUNT(*) FILTER (WHERE ip = $2 AND at > now() - interval '15 minutes')::int AS by_ip,
+            COUNT(*) FILTER (WHERE username = $1 AND at > now() - interval '60 minutes')::int AS by_user
+     FROM login_attempts WHERE NOT ok AND at > now() - interval '60 minutes' AND (username = $1 OR ip = $2)`, [username, ip]);
+  if (c.pair >= 5 || c.by_ip >= 20) return 'Too many wrong tries. Wait 15 minutes, then try again.';
+  if (c.by_user >= 30) return 'This account is protected after many wrong tries. Wait 30 minutes or ask the owner.';
+  return null;
+}
+async function checkPassword(user, password) {
+  // always do the slow check, so a wrong username takes as long as a wrong password (no guessing which names exist)
+  const ok = await bcrypt.compare(String(password), user ? user.password_hash : DUMMY_HASH);
+  return Boolean(user) && ok;
+}
 
 r.post('/auth/login', wrap(async (req) => {
   const { username, password } = req.body || {};
-  if (!username || !password) throw bad('Username and password required');
-  const { rows } = await pool.query('SELECT * FROM users WHERE username = $1', [String(username).trim().toLowerCase()]);
-  const user = rows[0];
-  if (!user || !(await bcrypt.compare(password, user.password_hash))) {
-    throw new HttpError(401, 'Invalid username or password');
-  }
+  if (!username || !password || typeof username !== 'string' || typeof password !== 'string') throw bad('Username and password required');
+  if (username.length > 60 || password.length > 128) throw new HttpError(401, 'Invalid username or password');
+  const name = username.trim().toLowerCase();
+  const ip = clientIp(req);
+  const wait = await tooManyTries(name, ip);
+  if (wait) throw new HttpError(429, wait);
+  const user = (await pool.query('SELECT * FROM users WHERE username = $1', [name])).rows[0];
+  const good = await checkPassword(user, password);
+  await pool.query('INSERT INTO login_attempts (username, ip, ok) VALUES ($1,$2,$3)', [name, ip, good]);
+  if (!good) throw new HttpError(401, 'Invalid username or password');
   if (!user.active) throw forbidden('This account has been switched off. Ask the owner.');
-  await pool.query('INSERT INTO audit_log (user_id, location_id, action) VALUES ($1,$2,$3)', [user.id, user.location_id, 'login']);
-  return { token: signToken(user), user: publicUser(user) };
+  // stronger hashing for passwords saved before
+  if (bcrypt.getRounds(user.password_hash) < BCRYPT_COST) {
+    await pool.query('UPDATE users SET password_hash = $1 WHERE id = $2', [await bcrypt.hash(password, BCRYPT_COST), user.id]);
+  }
+  const token = await createSession(pool, user, req);
+  await pool.query('INSERT INTO audit_log (user_id, location_id, action, detail) VALUES ($1,$2,$3,$4)', [user.id, user.location_id, 'login', JSON.stringify({ ip })]);
+  return { token, user: publicUser(user), mustChangePassword: user.must_change_password };
 }));
 
 r.use(authMiddleware);
@@ -45,11 +75,41 @@ r.get('/auth/me', wrap(async (req) => {
 r.post('/auth/change-password', wrap(async (req) => {
   const { currentPassword, newPassword } = req.body || {};
   if (!currentPassword || !newPassword) throw bad('Enter your current and new password');
-  if (newPassword.length < 6) throw bad('New password must be at least 6 characters');
   const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
-  if (!rows[0] || !(await bcrypt.compare(currentPassword, rows[0].password_hash))) throw bad('Current password is incorrect');
-  await pool.query('UPDATE users SET password_hash = $1, updated_at = now() WHERE id = $2', [await bcrypt.hash(newPassword, 10), req.user.userId]);
+  const wait = await tooManyTries(rows[0].username, clientIp(req));
+  if (wait) throw new HttpError(429, wait);
+  const good = await checkPassword(rows[0], currentPassword);
+  if (!good) {
+    await pool.query('INSERT INTO login_attempts (username, ip, ok) VALUES ($1,$2,false)', [rows[0].username, clientIp(req)]);
+    throw bad('Current password is incorrect');
+  }
+  const problem = passwordProblem(newPassword, rows[0].username);
+  if (problem) throw bad(problem);
+  if (await bcrypt.compare(newPassword, rows[0].password_hash)) throw bad('Choose a password different from the current one');
+  await pool.query('UPDATE users SET password_hash = $1, must_change_password = false, password_changed_at = now(), updated_at = now() WHERE id = $2',
+    [await bcrypt.hash(newPassword, BCRYPT_COST), req.user.userId]);
+  await revokeSessions(pool, req.user.userId, { except: req.user.sid }); // every other device must sign in again
+  require('../auth').forget(req.user.sid); // this sign-in is now free to work
   await audit(pool, req, 'change_password', 'user', req.user.userId);
+  return { ok: true };
+}));
+
+// Sign out: ends this sign-in on the server too
+r.post('/auth/logout', wrap(async (req) => {
+  await pool.query('UPDATE sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL', [req.user.sid]);
+  require('../auth').forget(req.user.sid);
+  return { ok: true };
+}));
+// Sign out on every phone and computer (e.g. a phone was lost)
+r.post('/auth/logout-all', wrap(async (req) => {
+  await revokeSessions(pool, req.user.userId);
+  await audit(pool, req, 'logout_all', 'user', req.user.userId);
+  return { ok: true };
+}));
+// Owner: sign a staff member out everywhere
+r.post('/users/:id/logout-all', requireRole('owner'), wrap(async (req) => {
+  await revokeSessions(pool, Number(req.params.id));
+  await audit(pool, req, 'logout_all', 'user', Number(req.params.id));
   return { ok: true };
 }));
 
@@ -101,11 +161,13 @@ r.post('/users', requireRole('manager'), wrap(async (req) => {
   if (!name || !username || !password || !role) throw bad('Name, username, password and role are required');
   if (!['owner', 'manager', 'cashier', 'viewer'].includes(role)) throw bad('Role must be owner, manager, cashier or viewer');
   if (role !== 'owner' && !locationId) throw bad('Choose the branch this person works at');
-  if (password.length < 6) throw bad('Password must be at least 6 characters');
+  if (typeof username !== 'string' || !/^[a-z0-9._-]{3,40}$/i.test(username.trim())) throw bad('Username: 3–40 letters, numbers, dot, dash or underscore');
+  const problem = passwordProblem(password, username.trim());
+  if (problem) throw bad(problem);
   const { rows } = await pool.query(
-    `INSERT INTO users (name, username, password_hash, role, location_id, phone, commission_rate)
-     VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-    [name.trim(), username.trim().toLowerCase(), await bcrypt.hash(password, 10), role, role === 'owner' ? null : locationId, phone, commissionRate]
+    `INSERT INTO users (name, username, password_hash, role, location_id, phone, commission_rate, must_change_password)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,true) RETURNING *`, // they choose their own password at first sign-in
+    [String(name).trim().slice(0, 80), username.trim().toLowerCase(), await bcrypt.hash(password, BCRYPT_COST), role, role === 'owner' ? null : locationId, phone, commissionRate]
   );
   await audit(pool, req, 'create', 'user', rows[0].id, { name, role, locationId });
   return { user: publicUser(rows[0]) };
@@ -122,16 +184,28 @@ r.put('/users/:id', requireRole('manager'), wrap(async (req) => {
   if (Number(req.params.id) === req.user.userId && (active === false || (role && role !== 'owner'))) {
     throw bad("You can't switch off or demote your own owner account");
   }
-  const hash = password ? (password.length < 6 ? (() => { throw bad('Password must be at least 6 characters'); })() : await bcrypt.hash(password, 10)) : null;
+  let hash = null;
+  if (password) {
+    const target = (await pool.query('SELECT username FROM users WHERE id = $1', [req.params.id])).rows[0];
+    const problem = passwordProblem(password, target && target.username);
+    if (problem) throw bad(problem);
+    hash = await bcrypt.hash(password, BCRYPT_COST);
+  }
+  const before = (await pool.query('SELECT role, location_id, active FROM users WHERE id = $1', [req.params.id])).rows[0];
   const { rows } = await pool.query(
     `UPDATE users SET name = COALESCE($1, name), role = COALESCE($2, role),
        location_id = CASE WHEN COALESCE($2, role) = 'owner' THEN NULL ELSE COALESCE($3, location_id) END,
        phone = COALESCE($4, phone), commission_rate = COALESCE($5, commission_rate), active = COALESCE($6, active),
-       password_hash = COALESCE($7, password_hash), updated_at = now()
+       password_hash = COALESCE($7, password_hash), must_change_password = CASE WHEN $7::text IS NULL THEN must_change_password ELSE true END,
+       updated_at = now()
      WHERE id = $8 RETURNING *`,
     [name, role, locationId, phone, commissionRate, active, hash, req.params.id]
   );
   if (!rows[0]) throw notFound('Staff member not found');
+  // a new password, being switched off, or a new role/branch ends all their current sign-ins
+  if (hash || !rows[0].active || (before && (before.role !== rows[0].role || before.location_id !== rows[0].location_id))) {
+    await revokeSessions(pool, rows[0].id);
+  }
   await audit(pool, req, password ? 'reset_password' : 'update', 'user', rows[0].id, { name, role, locationId, active });
   return { user: publicUser(rows[0]) };
 }));
@@ -178,7 +252,12 @@ async function saveBackup(db, kind, note = '', userId = null) {
   return b;
 }
 // Once a day (checked every hour while the server is awake)
+async function tidySecurity() {
+  await pool.query("DELETE FROM login_attempts WHERE at < now() - interval '30 days'");
+  await pool.query("DELETE FROM sessions WHERE expires_at < now() - interval '7 days'");
+}
 async function dailyBackup() {
+  await tidySecurity().catch(() => {});
   const last = (await pool.query("SELECT created_at FROM backups WHERE kind = 'daily' ORDER BY id DESC LIMIT 1")).rows[0];
   if (last && Date.now() - new Date(last.created_at).getTime() < 22 * 3600 * 1000) return null;
   const has = (await pool.query('SELECT (SELECT COUNT(*) FROM products) + (SELECT COUNT(*) FROM sales_v2) + (SELECT COUNT(*) FROM customers) AS n')).rows[0];
@@ -214,8 +293,13 @@ const RESET_PARTS = ['stock', 'sales', 'customers', 'products', 'purchasing', 't
 r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
   const b = req.body || {};
   if (b.confirm !== 'RESET') throw bad('Type RESET to confirm');
-  const me = (await pool.query('SELECT password_hash FROM users WHERE id = $1', [req.user.userId])).rows[0];
-  if (!me || !(await bcrypt.compare(String(b.password || ''), me.password_hash))) throw bad('Your password is incorrect');
+  const me = (await pool.query('SELECT username, password_hash FROM users WHERE id = $1', [req.user.userId])).rows[0];
+  const wait = me && await tooManyTries(me.username, clientIp(req));
+  if (wait) throw new HttpError(429, wait);
+  if (!me || !(await bcrypt.compare(String(b.password || ''), me.password_hash))) {
+    if (me) await pool.query('INSERT INTO login_attempts (username, ip, ok) VALUES ($1,$2,false)', [me.username, clientIp(req)]);
+    throw bad('Your password is incorrect');
+  }
   let parts = Array.isArray(b.parts) ? b.parts.filter((x) => RESET_PARTS.includes(x)) : [];
   if (b.parts === 'everything' || (Array.isArray(b.parts) && b.parts.includes('everything'))) parts = [...RESET_PARTS];
   if (!parts.length) throw bad('Choose what to reset');
@@ -289,3 +373,5 @@ r.get('/audit', requireRole('manager'), wrap(async (req) => {
 module.exports = r;
 module.exports.atLeast = atLeast;
 module.exports.dailyBackup = dailyBackup;
+module.exports.tooManyTries = tooManyTries;
+module.exports.tidySecurity = tidySecurity;

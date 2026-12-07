@@ -41,24 +41,46 @@ test.before(async () => {
 });
 test.after(async () => { server.close(); await pool.end(); });
 
+// Sign in like the app does: someone whose password was set by another person must choose their own first
+const PW = {};
+async function signIn(username, password) {
+  const u = username.toLowerCase();
+  const r = await call(null, 'POST', '/auth/login', { username, password: PW[u] || password });
+  assert.equal(r.status, 200, `sign in ${username}: ${JSON.stringify(r)}`);
+  if (r.mustChangePassword) {
+    const blocked = await fetch(`${base}/products`, { headers: { authorization: `Bearer ${r.token}` } });
+    assert.equal(blocked.status, 403, 'nothing else works until the password is changed');
+    const np = `${password}x`;
+    const c = await fetch(`${base}/auth/change-password`, { method: 'POST', headers: { authorization: `Bearer ${r.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ currentPassword: PW[u] || password, newPassword: np }) });
+    assert.equal(c.status, 200, 'password changed');
+    PW[u] = np;
+  }
+  return r.token;
+}
+
 test('migration: old tables gone, 5 branches, owner created', async () => {
   const t = await pool.query("SELECT to_regclass('items') AS i, to_regclass('sales') AS s");
   assert.equal(t.rows[0].i, null); assert.equal(t.rows[0].s, null);
   const l = await pool.query('SELECT name FROM locations ORDER BY id');
   assert.deepEqual(l.rows.map((x) => x.name), ['M-Tech Main Branch', 'Mujahid Comms', 'M-Tech Al-Madina Plaza', 'M-Tech Dansuleka', 'M-Tech Store']);
+  // the starting password works only to choose a new one
   const r = await call(null, 'POST', '/auth/login', { username: 'muhammad', password: 'changeme123' });
-  assert.equal(r.status, 200); tokens.owner = r.token;
+  assert.equal(r.status, 200); assert.equal(r.mustChangePassword, true);
+  tokens.owner = r.token;
+  assert.equal((await call('owner', 'GET', '/settings')).status, 403, 'blocked until the password is changed');
+  assert.equal((await call('owner', 'POST', '/auth/change-password', { currentPassword: 'changeme123', newPassword: '12345678' })).status, 400, 'common password refused');
+  await ok('owner', 'POST', '/auth/change-password', { currentPassword: 'changeme123', newPassword: 'newpass99' });
   ids.main = 1; ids.mjc = 2; ids.amp = 3;
   const s = await ok('owner', 'GET', '/settings');
   assert.equal(s.settings.business.address, '');
 });
 
 test('staff: create manager and cashier; cashier is locked to own branch', async () => {
-  await ok('owner', 'POST', '/users', { name: 'Aisha', username: 'aisha', password: 'secret1', role: 'manager', locationId: ids.main });
-  const c = await ok('owner', 'POST', '/users', { name: 'Sani', username: 'sani', password: 'secret1', role: 'cashier', locationId: ids.main, commissionRate: 2 });
+  await ok('owner', 'POST', '/users', { name: 'Aisha', username: 'aisha', password: 'Shop2pass9', role: 'manager', locationId: ids.main });
+  const c = await ok('owner', 'POST', '/users', { name: 'Sani', username: 'sani', password: 'Shop2pass9', role: 'cashier', locationId: ids.main, commissionRate: 2 });
   ids.cashier = c.user.id;
-  tokens.manager = (await call(null, 'POST', '/auth/login', { username: 'aisha', password: 'secret1' })).token;
-  tokens.cashier = (await call(null, 'POST', '/auth/login', { username: 'SANI', password: 'secret1' })).token;
+  tokens.manager = await signIn('aisha', 'Shop2pass9');
+  tokens.cashier = await signIn('SANI', 'Shop2pass9');
   assert.equal((await call('cashier', 'POST', '/users', { name: 'x', username: 'x', password: 'xxxxxx', role: 'owner' })).status, 403);
   assert.equal((await call('cashier', 'POST', '/products', { name: 'x' })).status, 403);
   assert.equal((await call('cashier', 'POST', '/stock-takes', {})).status, 403);
@@ -261,8 +283,7 @@ test('sync pull: full and incremental', async () => {
 });
 
 test('owner: change password, opening debt balance, AI off without key', async () => {
-  await ok('owner', 'POST', '/auth/change-password', { currentPassword: 'changeme123', newPassword: 'newpass99' });
-  assert.equal((await call(null, 'POST', '/auth/login', { username: 'muhammad', password: 'changeme123' })).status, 401);
+  assert.equal((await call(null, 'POST', '/auth/login', { username: 'muhammad', password: 'changeme123' })).status, 401, 'old password no longer works');
   const c = await ok('owner', 'POST', '/customers', { name: 'Old book debtor' });
   const a = await ok('owner', 'POST', `/customers/${c.customer.id}/adjust`, { amount: 25000, note: 'Carried over from paper book' });
   assert.equal(a.balance, 25000);
@@ -270,11 +291,14 @@ test('owner: change password, opening debt balance, AI off without key', async (
   assert.equal(st.enabled, !!process.env.ANTHROPIC_API_KEY);
   // turning off a staff account blocks their login
   await ok('owner', 'PUT', `/users/${ids.cashier}`, { active: false });
-  assert.equal((await call(null, 'POST', '/auth/login', { username: 'sani', password: 'secret1' })).status, 403);
+  assert.equal((await call(null, 'POST', '/auth/login', { username: 'sani', password: PW.sani })).status, 403);
+  assert.equal((await call('cashier', 'GET', '/products')).status, 401, 'switching off also ends their current sign-in at once');
+  await ok('owner', 'PUT', `/users/${ids.cashier}`, { active: true }); // back on for the next tests
+  tokens.cashier = await signIn('sani', 'Shop2pass9');
 });
 
 test('mark-up: selling above/below owner price, staff share', async () => {
-  tokens.cashier2 = (await ok('owner', 'POST', '/users', { name: 'Bello', username: 'bello', password: 'secret1', role: 'cashier', locationId: 1 }), (await call(null, 'POST', '/auth/login', { username: 'bello', password: 'secret1' })).token);
+  tokens.cashier2 = (await ok('owner', 'POST', '/users', { name: 'Bello', username: 'bello', password: 'Shop2pass9', role: 'cashier', locationId: 1 }), await signIn('bello', 'Shop2pass9'));
   await ok('owner', 'PUT', '/settings/sales', { value: { cashierMaxDiscountPct: 10, markupCeoSharePct: 50, loyaltyPointsPer1000: 0 } });
   await ok('manager', 'POST', '/products', { clientId: 'mk', name: 'Markup test item', costPrice: 1000, retailPrice: 2000, wholesalePrice: 1500, qty: 20 });
   const pid = (await ok('manager', 'GET', '/products')).products.find((p) => p.name === 'Markup test item').id;
@@ -326,8 +350,8 @@ test('reports: money received by period and customer, who buys, stock received',
 });
 
 test('staff: a manager can add a cashier only at their own branch', async () => {
-  assert.equal((await call('manager', 'POST', '/users', { name: 'X', username: 'mgrx', password: 'secret1', role: 'manager', locationId: 1 })).status, 403);
-  const u = await ok('manager', 'POST', '/users', { name: 'Hadiza', username: 'hadiza', password: 'secret1', role: 'cashier', locationId: 3 });
+  assert.equal((await call('manager', 'POST', '/users', { name: 'X', username: 'mgrx', password: 'Shop2pass9', role: 'manager', locationId: 1 })).status, 403);
+  const u = await ok('manager', 'POST', '/users', { name: 'Hadiza', username: 'hadiza', password: 'Shop2pass9', role: 'cashier', locationId: 3 });
   assert.equal(u.user.locationId, 1, 'forced to the manager branch');
   assert.equal((await call('manager', 'PUT', `/users/${u.user.id}`, { role: 'owner' })).status, 403);
   await ok('manager', 'PUT', `/users/${u.user.id}`, { phone: '0801' });
@@ -376,9 +400,9 @@ test('boss requests and payments to the boss with a photo; daily report; branch 
 });
 
 test('viewer: a shop member only sees selling price and availability, cannot change or see anything else', async () => {
-  const v = await ok('manager', 'POST', '/users', { name: 'Bala', username: 'bala', password: 'secret1', role: 'viewer', locationId: 1 });
+  const v = await ok('manager', 'POST', '/users', { name: 'Bala', username: 'bala', password: 'Shop2pass9', role: 'viewer', locationId: 1 });
   assert.equal(v.user.role, 'viewer'); assert.equal(v.user.locationId, 1);
-  tokens.viewer = (await ok(null, 'POST', '/auth/login', { username: 'bala', password: 'secret1' })).token;
+  tokens.viewer = await signIn('bala', 'Shop2pass9');
   const pull = await ok('viewer', 'GET', '/sync/pull');
   const p = pull.products.find((x) => x.id === ids.a);
   assert.ok(n(p.retail_price) > 0, 'sees selling price');
@@ -417,7 +441,7 @@ test('selling price per item: set by the branch manager, private to that branch,
   // owner and other branches do not receive branch 1's selling prices
   const own = await ok('owner', 'GET', '/sync/pull');
   assert.ok(own.stock.every((x) => x.sell_price === undefined), 'owner sees no selling prices');
-  const t2 = (await ok('owner', 'POST', '/users', { name: 'Musa', username: 'musa2', password: 'secret1', role: 'cashier', locationId: 2 }), (await call(null, 'POST', '/auth/login', { username: 'musa2', password: 'secret1' })).token);
+  const t2 = (await ok('owner', 'POST', '/users', { name: 'Musa', username: 'musa2', password: 'Shop2pass9', role: 'cashier', locationId: 2 }), await signIn('musa2', 'Shop2pass9'));
   tokens.other = t2;
   const other = await ok('other', 'GET', '/sync/pull');
   assert.equal((stockOf(other, ids.a, 1) || {}).sell_price, undefined, 'branch 2 cannot see branch 1 prices');
@@ -556,8 +580,71 @@ test('item requests between branches, with red/blue notifications', async () => 
   assert.ok((await ok('owner', 'GET', '/notifications')).notifications.length >= 6);
 });
 
+test('security: guessing blocked, sign-out really ends access, forged tokens and other websites refused', async () => {
+  // 5 wrong passwords for one name from one address -> locked for 15 minutes, even with the right password
+  for (let i = 0; i < 5; i++) assert.equal((await call(null, 'POST', '/auth/login', { username: 'bello', password: `wrong${i}pass` })).status, 401);
+  const locked = await call(null, 'POST', '/auth/login', { username: 'bello', password: PW.bello });
+  assert.equal(locked.status, 429); assert.match(locked.error, /Wait 15 minutes/);
+  // unknown usernames give the same answer as wrong passwords
+  const unknown = await call(null, 'POST', '/auth/login', { username: 'nobody-here', password: 'whatever12' });
+  assert.equal(unknown.status, 401); assert.equal(unknown.error, 'Invalid username or password');
+  await pool.query("DELETE FROM login_attempts WHERE username = 'bello'");
+
+  // sign out ends the sign-in on the server: the same token stops working
+  const t = await signIn('aisha', 'Shop2pass9');
+  tokens.tmp = t;
+  await ok('tmp', 'GET', '/products');
+  await ok('tmp', 'POST', '/auth/logout');
+  assert.equal((await call('tmp', 'GET', '/products')).status, 401, 'token dead after sign out');
+  // sign out everywhere
+  tokens.a1 = await signIn('aisha', 'Shop2pass9'); tokens.a2 = await signIn('aisha', 'Shop2pass9');
+  await ok('a1', 'POST', '/auth/logout-all');
+  assert.equal((await call('a2', 'GET', '/products')).status, 401);
+  // changing someone's role ends their sign-ins (no old powers left in a token)
+  tokens.manager = await signIn('aisha', 'Shop2pass9');
+  const me = (await ok('manager', 'GET', '/auth/me')).user;
+  await ok('owner', 'PUT', `/users/${me.id}`, { role: 'cashier' });
+  assert.equal((await call('manager', 'GET', '/products')).status, 401);
+  await ok('owner', 'PUT', `/users/${me.id}`, { role: 'manager' });
+  tokens.manager = await signIn('aisha', 'Shop2pass9');
+  // a password reset by the owner: signed out everywhere and must choose a new one
+  await ok('owner', 'PUT', `/users/${me.id}`, { password: 'Temp4reset9' });
+  assert.equal((await call('manager', 'GET', '/products')).status, 401);
+  delete PW.aisha; tokens.manager = await signIn('aisha', 'Temp4reset9');
+  await ok('manager', 'GET', '/products');
+
+  // forged / tampered tokens
+  const jwt = require('jsonwebtoken');
+  tokens.forged = jwt.sign({ sid: 'made-up', uid: 1 }, 'some-other-secret');
+  assert.equal((await call('forged', 'GET', '/products')).status, 401);
+  tokens.none = jwt.sign({ sid: 'x', uid: 1 }, '', { algorithm: 'none' });
+  assert.equal((await call('none', 'GET', '/products')).status, 401);
+  tokens.old = jwt.sign({ userId: 1, role: 'owner' }, process.env.JWT_SECRET); // old-style token without a session
+  assert.equal((await call('old', 'GET', '/products')).status, 401);
+
+  // weak passwords refused for new staff
+  for (const pw of ['short1', '12345678', 'abcdefgh', 'zara2024zara']) {
+    assert.equal((await call('owner', 'POST', '/users', { name: 'Zara', username: 'zara2024', password: pw, role: 'cashier', locationId: 1 })).status, 400, pw);
+  }
+
+  // another website cannot call the server from a browser; security headers present
+  const evil = await fetch(`${base}/health`.replace('/health', '/products'), { headers: { origin: 'https://evil.example.com', authorization: `Bearer ${tokens.owner}` } });
+  assert.equal(evil.status, 403);
+  const h = await fetch(`${base}/health`, { headers: { origin: 'https://aminuddeenimam.github.io' } });
+  assert.equal(h.headers.get('access-control-allow-origin'), 'https://aminuddeenimam.github.io');
+  assert.equal(h.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(h.headers.get('x-frame-options'), 'DENY');
+  assert.ok(h.headers.get('strict-transport-security'));
+  assert.equal(h.headers.get('x-powered-by'), null);
+  // oversized body refused
+  const big = await fetch(`${base}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ username: 'x', password: 'y'.repeat(5 * 1024 * 1024) }) });
+  assert.equal(big.status, 413);
+  // a fake "photo" that is not a picture is refused
+  assert.equal((await call('manager', 'POST', '/expenses', { amount: 100, kind: 'expense', photo: 'data:image/png;base64,<script>alert(1)</script>' })).status, 400);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
-  assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'secret1' })).status, 403);
+  assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'reset', password: 'newpass99' })).status, 400);
   await ok('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'newpass99', locationId: 2 });

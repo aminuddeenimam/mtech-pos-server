@@ -132,7 +132,7 @@ r.post('/expenses', wrap(async (req) => {
   }
   let attachmentId = null;
   if (b.photo) {
-    const m = /^data:(image\/(jpeg|png|webp));base64,/.exec(String(b.photo));
+    const m = /^data:(image\/(jpeg|png|webp));base64,[A-Za-z0-9+/]+={0,2}$/.exec(String(b.photo));
     if (!m) throw bad('The photo must be a picture');
     if (b.photo.length > 1500000) throw bad('The photo is too large');
     attachmentId = (await pool.query('INSERT INTO attachments (user_id, mime, data, bytes) VALUES ($1,$2,$3,$4) RETURNING id',

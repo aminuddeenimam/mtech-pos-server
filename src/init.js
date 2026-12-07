@@ -83,13 +83,17 @@ async function initDatabase() {
 
   const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM users');
   if (rows[0].n === 0) {
-    const hash = await bcrypt.hash('changeme123', 10);
+    const hash = await bcrypt.hash('changeme123', 12);
     await pool.query(
-      `INSERT INTO users (name, username, password_hash, role, location_id)
-       VALUES ('Muhammad', 'muhammad', $1, 'owner', NULL)`,
+      `INSERT INTO users (name, username, password_hash, role, location_id, must_change_password)
+       VALUES ('Muhammad', 'muhammad', $1, 'owner', NULL, true)`, // the starting password must be changed at first sign-in
       [hash]
     );
     console.log('Owner account created: username "muhammad" (change the password after first login)');
+  }
+  // anyone still using the starting password must choose a new one (enforced by the server)
+  for (const u of (await pool.query('SELECT id, password_hash FROM users WHERE NOT must_change_password')).rows) {
+    if (await bcrypt.compare('changeme123', u.password_hash)) await pool.query('UPDATE users SET must_change_password = true WHERE id = $1', [u.id]);
   }
   console.log('Database ready.');
 }
