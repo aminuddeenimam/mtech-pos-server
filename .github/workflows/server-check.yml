@@ -1,6 +1,9 @@
 name: Server check
 # Run by hand (Actions tab → Server check → Run): tests the live server from GitHub's computers.
-on: workflow_dispatch
+on:
+  workflow_dispatch: {}
+  push:
+    paths: ['.github/workflows/server-check.yml']
 jobs:
   check:
     runs-on: ubuntu-latest
