@@ -33,7 +33,7 @@ const wrap = (fn) => async (req, res) => {
     const out = await fn(req, res);
     if (out !== undefined && !res.headersSent) res.json(out);
   } catch (err) {
-    if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+    if (err instanceof HttpError) return res.status(err.status).json(err.code ? { error: err.message, code: err.code } : { error: err.message });
     if (err.code === '23505') return res.status(409).json({ error: 'That already exists (duplicate)' });
     console.error(err);
     res.status(500).json({ error: 'Something went wrong on the server' });

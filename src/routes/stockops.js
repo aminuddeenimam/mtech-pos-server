@@ -169,7 +169,8 @@ async function createTransfer(db, req, { from, to, lines, note, priceMode, clien
     const productId = await resolveId(db, 'products', l.productId, l.productClientId);
     const p = productId && (await db.query('SELECT name, retail_price FROM products WHERE id = $1', [productId])).rows[0];
     const qty = int(l.qty);
-    if (!p || qty <= 0) continue;
+    if (!p) { const e = bad('Some items on this device are out of date (they were removed on the server). Refresh and add them again.'); e.code = 'STALE_ITEM'; throw e; }
+    if (qty <= 0) continue;
     const price = l.unitPrice != null && l.unitPrice !== '' ? money(l.unitPrice) : Number(p.retail_price);
     await db.query('INSERT INTO transfer_lines (transfer_id, product_id, name, qty, unit_price) VALUES ($1,$2,$3,$4,$5)', [t.id, productId, p.name, qty, price]);
     await moveStock(db, { productId, locationId: from, change: -qty, reason: 'transfer_out', refType: 'transfer', refId: t.id, userId: req.user.userId });
