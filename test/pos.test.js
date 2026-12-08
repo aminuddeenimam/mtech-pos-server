@@ -663,6 +663,30 @@ test('money paid to the boss on an earlier day; old items left on a device', asy
   assert.ok(sale.status < 300, 'the sale and its money are kept: ' + sale.error);
 });
 
+test('staff chat: one room for all branches, unread dot, safe text, owner can remove', async () => {
+  const m1 = await ok('manager', 'POST', '/chat', { clientId: 'ch1', body: '  Who has Y6 2017 LCD? <script>alert(1)</script>  ' });
+  assert.equal(m1.message.body, 'Who has Y6 2017 LCD? <script>alert(1)</script>', 'kept as plain text (the app shows it escaped), trimmed');
+  assert.equal((await ok('manager', 'POST', '/chat', { clientId: 'ch1', body: 'again' })).message.id, m1.message.id, 'sent twice offline = one message');
+  const seen = await ok('cashier', 'GET', '/chat');
+  assert.ok(seen.messages.some((m) => m.id === m1.message.id && m.user_name === 'Aisha'));
+  assert.ok(seen.unread >= 1, 'others see it as unread');
+  assert.equal((await ok('manager', 'GET', '/chat/unread')).unread, 0, 'own message is not unread');
+  assert.ok((await ok('cashier', 'GET', '/notifications')).counts.chat >= 1, 'the bell knows too');
+  assert.equal((await ok('cashier', 'POST', '/chat/read', { lastId: m1.message.id })).unread, 0);
+  const m2 = await ok('cashier', 'POST', '/chat', { body: 'Main branch has 4' });
+  assert.ok((await ok('cashier', 'GET', `/chat?after=${m1.message.id}`)).messages.some((m) => m.id === m2.message.id), 'polling for new ones');
+  assert.equal((await call('cashier', 'DELETE', `/chat/${m1.message.id}`)).status, 403, 'not your message');
+  await ok('cashier', 'DELETE', `/chat/${m2.message.id}`);
+  await ok('owner', 'DELETE', `/chat/${m1.message.id}`);
+  const after = await ok('manager', 'GET', '/chat');
+  assert.equal(after.messages.find((m) => m.id === m1.message.id).body, '', 'removed text is gone');
+  assert.equal((await call('manager', 'POST', '/chat', { body: '   ' })).status, 400);
+  assert.equal((await call('manager', 'POST', '/chat', { body: 'x'.repeat(1001) })).status, 400);
+  let last;
+  for (let i = 0; i < 21; i++) last = await call('manager', 'POST', '/chat', { body: 'spam ' + i });
+  assert.equal(last.status, 400, 'no flooding');
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

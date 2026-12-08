@@ -137,7 +137,9 @@ r.get('/notifications', wrap(async (req) => {
   const unread = (await pool.query(
     `SELECT COUNT(*)::int AS n FROM notifications n LEFT JOIN notification_reads r ON r.notification_id = n.id AND r.user_id = $1
      WHERE r.user_id IS NULL AND n.created_at > now() - interval '30 days' AND ${where}`, params)).rows[0].n;
-  return { notifications: rows, counts: { requests: reqs, transfers: trs, action: reqs + trs, unread } };
+  const ch = require('./chat');
+  const chat = await ch.unreadFor(req.user.userId);
+  return { notifications: rows, counts: { requests: reqs, transfers: trs, action: reqs + trs, unread, chat }, chatLatest: chat ? await ch.latestFor(req.user.userId) : null };
 }));
 
 r.post('/notifications/read', wrap(async (req) => {

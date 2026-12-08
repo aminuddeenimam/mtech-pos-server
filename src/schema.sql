@@ -524,3 +524,20 @@ CREATE TABLE IF NOT EXISTS login_attempts (
 );
 CREATE INDEX IF NOT EXISTS login_attempts_user ON login_attempts(username, at);
 CREATE INDEX IF NOT EXISTS login_attempts_ip ON login_attempts(ip, at);
+
+-- Staff chat: one room for all branches
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  location_id INTEGER REFERENCES locations(id),
+  body TEXT NOT NULL CHECK (char_length(body) <= 1000),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS chat_messages_created_idx ON chat_messages (created_at);
+CREATE TABLE IF NOT EXISTS chat_reads (
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  last_read_id INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

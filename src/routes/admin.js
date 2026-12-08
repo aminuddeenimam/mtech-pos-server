@@ -59,7 +59,8 @@ r.use(authMiddleware);
 
 // Viewers (shop members) may only look items up: selling price and availability. Everything else is refused here.
 const VIEWER_ALLOWED = [['GET', /^\/auth\/me$/], ['POST', /^\/auth\/change-password$/], ['GET', /^\/locations$/],
-  ['GET', /^\/sync\/pull$/], ['GET', /^\/products$/], ['GET', /^\/products\/lookup$/]];
+  ['GET', /^\/sync\/pull$/], ['GET', /^\/products$/], ['GET', /^\/products\/lookup$/],
+  ['GET', /^\/chat$/], ['GET', /^\/chat\/unread$/], ['POST', /^\/chat$/], ['POST', /^\/chat\/read$/], ['DELETE', /^\/chat\/\d+$/]];
 r.use((req, res, next) => {
   if (req.user.role !== 'viewer') return next();
   if (VIEWER_ALLOWED.some(([m, re]) => m === req.method && re.test(req.path))) return next();
@@ -301,7 +302,8 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
     throw bad('Your password is incorrect');
   }
   let parts = Array.isArray(b.parts) ? b.parts.filter((x) => RESET_PARTS.includes(x)) : [];
-  if (b.parts === 'everything' || (Array.isArray(b.parts) && b.parts.includes('everything'))) parts = [...RESET_PARTS];
+  const everything = b.parts === 'everything' || (Array.isArray(b.parts) && b.parts.includes('everything'));
+  if (everything) parts = [...RESET_PARTS];
   if (!parts.length) throw bad('Choose what to reset');
   // things that depend on each other
   if (parts.includes('products')) parts.push('stock', 'sales', 'purchasing', 'transfers', 'stocktakes');
@@ -325,6 +327,7 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       await del('DELETE FROM damaged_items WHERE sale_id IS NOT NULL');
     }
     if (parts.includes('customers')) done.customers = await del('DELETE FROM customers');
+    if (everything && !loc) { done.chat = await del('DELETE FROM chat_messages'); await del('DELETE FROM chat_reads'); } // a fresh app starts with an empty chat
     if (parts.includes('stocktakes')) done.stockTakes = await del('DELETE FROM stock_takes');
     if (parts.includes('transfers')) { await del('DELETE FROM item_requests'); await del("DELETE FROM notifications WHERE ref_type IN ('transfer','request')"); done.transfers = await del('DELETE FROM transfers'); }
     if (parts.includes('purchasing')) {
