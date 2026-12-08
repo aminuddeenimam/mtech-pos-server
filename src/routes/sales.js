@@ -52,12 +52,14 @@ r.post('/sales', wrap(async (req) => {
     let subtotal = 0, lineDiscounts = 0, costTotal = 0;
     const lines = [];
     for (const l of b.lines) {
-      const productId = await resolveId(db, 'products', l.productId, l.productClientId);
+      let productId = await resolveId(db, 'products', l.productId, l.productClientId);
       const qty = int(l.qty);
       if (qty <= 0) throw bad(`Quantity for ${l.name || 'an item'} must be at least 1`);
       let cost = 0, name = l.name, listPrice = null, wholesale = null;
       if (productId) {
         const p = (await db.query('SELECT name, cost_price, retail_price, wholesale_price FROM products WHERE id = $1', [productId])).rows[0];
+        // an item this device still had from before a reset: keep the sale and its money, as a line with no stock item
+        if (!p) productId = null;
         if (p) {
           cost = Number(p.cost_price); name = name || p.name; wholesale = Number(p.wholesale_price) || null;
           // the owner's set price for this kind of sale; the app may send the price it showed (offline)

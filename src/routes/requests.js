@@ -65,7 +65,7 @@ r.post('/requests', wrap(async (req) => {
     let units = 0;
     for (const l of lines) {
       const p = (await db.query('SELECT name FROM products WHERE id = $1 AND deleted_at IS NULL', [l.productId])).rows[0];
-      if (!p) continue;
+      if (!p) { const e = bad('Some items on this device are out of date (they were removed on the server). Refresh and add them again.'); e.code = 'STALE_ITEM'; throw e; }
       await db.query('INSERT INTO item_request_lines (request_id, product_id, name, qty) VALUES ($1,$2,$3,$4)', [q.id, l.productId, p.name, l.qty]);
       units += l.qty;
     }

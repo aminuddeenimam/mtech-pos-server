@@ -643,6 +643,26 @@ test('security: guessing blocked, sign-out really ends access, forged tokens and
   assert.equal((await call('manager', 'POST', '/expenses', { amount: 100, kind: 'expense', photo: 'data:image/png;base64,<script>alert(1)</script>' })).status, 400);
 });
 
+test('money paid to the boss on an earlier day; old items left on a device', async () => {
+  const day = (d) => new Date(d.getTime() + 3600000).toISOString().slice(0, 10);
+  const threeAgo = new Date(Date.now() - 3 * 86400000);
+  const ts = new Date(day(threeAgo) + 'T12:00:00+01:00').toISOString();
+  const e = await ok('cashier', 'POST', '/expenses', { kind: 'remittance', amount: 250000, method: 'transfer', timestamp: ts });
+  assert.equal(e.expense.cash_session_id, null, 'a late entry does not touch the till that is open today');
+  const rep = await ok('cashier', 'GET', `/reports/daily?date=${day(threeAgo)}`);
+  assert.equal(n(rep.totals.paidToBoss), 250000, 'shows on the day it was paid');
+  const fut = await call('cashier', 'POST', '/expenses', { kind: 'remittance', amount: 1000, timestamp: new Date(Date.now() + 2 * 86400000).toISOString() });
+  assert.equal(fut.status, 400, 'no future days');
+  assert.equal((await call('cashier', 'POST', '/expenses', { kind: 'remittance', amount: 1000, timestamp: 'not a date' })).status, 400);
+  // an item id the server no longer has (left on a device from before a reset)
+  const tr = await call('manager', 'POST', '/transfers', { toLocationId: ids.mjc, lines: [{ productId: 987654, qty: 1 }] });
+  assert.equal(tr.status, 400); assert.equal(tr.code, 'STALE_ITEM', 'clear answer, not "Add at least one item"');
+  const rq = await call('manager', 'POST', '/requests', { toLocationId: ids.mjc, lines: [{ productId: 987654, qty: 1 }] });
+  assert.equal(rq.code, 'STALE_ITEM');
+  const sale = await call('cashier', 'POST', '/sales', { clientId: 'stale1', lines: [{ productId: 987654, name: 'Old screen', qty: 1, unitPrice: 5000 }], payments: [{ method: 'cash', amount: 5000 }] });
+  assert.ok(sale.status < 300, 'the sale and its money are kept: ' + sale.error);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

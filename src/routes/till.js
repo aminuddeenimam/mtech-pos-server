@@ -138,14 +138,25 @@ r.post('/expenses', wrap(async (req) => {
     attachmentId = (await pool.query('INSERT INTO attachments (user_id, mime, data, bytes) VALUES ($1,$2,$3,$4) RETURNING id',
       [req.user.userId, m[1], b.photo, Math.round(b.photo.length * 0.75)])).rows[0].id;
   }
-  const session = (await pool.query("SELECT id FROM cash_sessions WHERE location_id = $1 AND status = 'open'", [loc])).rows[0];
+  // the day it happened: today by default, or an earlier day recorded late (never the future, at most a year back)
+  let when = null;
+  if (b.timestamp) {
+    when = new Date(b.timestamp);
+    if (Number.isNaN(when.getTime())) throw bad('The date is not valid');
+    if (when.getTime() > Date.now() + 5 * 60 * 1000) throw bad('The date cannot be in the future');
+    if (when.getTime() < Date.now() - 366 * 86400000) throw bad('The date is more than a year ago');
+  }
+  const lagosDay = (d) => new Date(d.getTime() + 3600000).toISOString().slice(0, 10);
+  const lateEntry = when && lagosDay(when) !== lagosDay(new Date());
+  // only today's money out counts against the till that is open now
+  const session = lateEntry ? null : (await pool.query("SELECT id FROM cash_sessions WHERE location_id = $1 AND status = 'open'", [loc])).rows[0];
   const { rows } = await pool.query(
     `INSERT INTO expenses (client_id, location_id, user_id, category, amount, method, note, cash_session_id, timestamp, kind, reference, attachment_id)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8, COALESCE($9, now()), $10, $11, $12) RETURNING *`,
     [b.clientId || null, loc, req.user.userId, b.category || (kind === 'remittance' ? 'Paid to boss' : kind === 'boss' ? 'Boss request' : 'General'), amount,
-      ['cash', 'transfer', 'pos', 'other'].includes(b.method) ? b.method : 'cash', b.note || '', session ? session.id : null, b.timestamp || null, kind, b.reference || '', attachmentId]
+      ['cash', 'transfer', 'pos', 'other'].includes(b.method) ? b.method : 'cash', b.note || '', session ? session.id : null, when ? when.toISOString() : null, kind, b.reference || '', attachmentId]
   );
-  await audit(pool, req, kind === 'remittance' ? 'paid_to_boss' : kind === 'boss' ? 'boss_request' : 'create', 'expense', rows[0].id, { amount, category: b.category, kind });
+  await audit(pool, req, kind === 'remittance' ? 'paid_to_boss' : kind === 'boss' ? 'boss_request' : 'create', 'expense', rows[0].id, { amount, category: b.category, kind, ...(lateEntry ? { forDay: lagosDay(when) } : {}) });
   return { expense: rows[0] };
 }));
 
