@@ -1,6 +1,7 @@
 // "Ask M-Tech AI": answers questions about the business from live POS numbers,
 // fills in product details, and explains stock-take gaps.
-// Needs ANTHROPIC_API_KEY on the server; without it the app hides AI features.
+// Needs ANTHROPIC_API_KEY (paid) or GEMINI_API_KEY (Google's free tier) on the server; without either the app hides AI features.
+// If both are set, Claude is used.
 const express = require('express');
 const { pool, wrap, bad, HttpError, atLeast } = require('../lib');
 const { summary } = require('./reports');
@@ -8,10 +9,51 @@ const { loadTake } = require('./stockops');
 
 const r = express.Router();
 const MODEL = process.env.AI_MODEL || 'claude-sonnet-5-5';
-const enabled = () => !!process.env.ANTHROPIC_API_KEY;
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+const provider = () => (process.env.ANTHROPIC_API_KEY ? 'claude' : process.env.GEMINI_API_KEY ? 'gemini' : null);
+const enabled = () => !!provider();
+const modelName = () => (provider() === 'claude' ? MODEL : provider() === 'gemini' ? GEMINI_MODEL : null);
+
+// Gemini wants the talk to start with the user and to alternate; join back-to-back turns of the same side
+function geminiTurns(messages) {
+  const out = [];
+  for (const m of messages) {
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    if (!out.length && role === 'model') continue;
+    const last = out[out.length - 1];
+    if (last && last.role === role) last.parts[0].text += '\n\n' + m.content;
+    else out.push({ role, parts: [{ text: m.content }] });
+  }
+  return out;
+}
+
+// Google Gemini (free tier: no card needed; Google may use free-tier requests to improve its products)
+async function callGemini({ system, messages, maxTokens }) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(GEMINI_MODEL)}:generateContent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: system }] },
+      contents: geminiTurns(messages),
+      // room for the model's own thinking as well as the answer
+      generationConfig: { maxOutputTokens: Math.max(4096, maxTokens * 4) },
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 429) throw new HttpError(429, 'The free AI is busy (too many questions just now). Wait a minute and ask again.');
+  if (!res.ok) {
+    console.error('Gemini error', res.status, data && data.error && data.error.message);
+    throw new HttpError(502, 'The AI service did not answer. Try again in a moment.');
+  }
+  const parts = (((data.candidates || [])[0] || {}).content || {}).parts || [];
+  const text = parts.filter((x) => typeof x.text === 'string' && !x.thought).map((x) => x.text).join('').trim();
+  if (!text) throw new HttpError(502, 'The AI could not answer that. Try asking in a different way.');
+  return text;
+}
 
 async function callClaude({ system, messages, maxTokens = 1200 }) {
   if (!enabled()) throw new HttpError(503, 'AI is not switched on yet (no API key on the server)');
+  if (provider() === 'gemini') return callGemini({ system, messages, maxTokens });
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -81,7 +123,7 @@ async function businessContext(req) {
   return ctx;
 }
 
-r.get('/ai/status', wrap(async () => ({ enabled: enabled(), model: enabled() ? MODEL : null })));
+r.get('/ai/status', wrap(async () => ({ enabled: enabled(), provider: provider(), model: modelName() })));
 
 // body: { question, history: [{ role, content }] }
 r.post('/ai/ask', wrap(async (req) => {
@@ -117,3 +159,4 @@ Compatibility = phone models it fits. Leave a field "" if unsure.`,
 }));
 
 module.exports = r;
+module.exports._test = { callClaude, provider };
