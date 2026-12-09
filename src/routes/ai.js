@@ -78,7 +78,7 @@ Be short, clear and practical: lead with the answer, then at most a few bullet p
 If the data does not contain the answer, say what is missing instead of guessing. Never invent numbers.
 The user may write in English, Hausa or Pidgin — reply in the same language they used.`;
 
-async function businessContext(req) {
+async function businessContext(req, question = '') {
   const owner = req.user.role === 'owner';
   const loc = owner ? (Number(req.query.locationId || (req.body && req.body.locationId)) || null) : req.user.locationId;
   const now = new Date();
@@ -93,7 +93,7 @@ async function businessContext(req) {
   ]);
   const trim = (s) => ({ totals: s.totals, topProducts: s.topProducts.slice(0, 10), byCategory: s.byCategory.slice(0, 8), staff: s.staff, branches: s.branches, byDay: s.byDay });
   const debtors = (await pool.query(
-    `SELECT name, phone, balance, credit_limit,
+    `SELECT name, ${provider() === 'gemini' ? '' : 'phone, '}balance, credit_limit,
        (SELECT MIN(timestamp) FROM sales_v2 s WHERE s.customer_id = c.id AND s.balance_due > 0 AND s.status = 'completed') AS oldest_unpaid,
        (SELECT MAX(timestamp) FROM payments p WHERE p.customer_id = c.id AND p.kind = 'debt') AS last_payment
      FROM customers c WHERE deleted_at IS NULL AND balance > 0 ORDER BY balance DESC LIMIT 20`
@@ -104,8 +104,32 @@ async function businessContext(req) {
      WHERE p.deleted_at IS NULL AND p.track_stock AND s.qty <= s.reorder_point AND ($1::int IS NULL OR s.location_id = $1)
      ORDER BY s.qty LIMIT 40`, [loc]
   )).rows;
+  // stock totals per branch (selling value; cost only for the owner)
+  const stockTotals = (await pool.query(
+    `SELECT l.name AS branch, COUNT(*) FILTER (WHERE s.qty > 0)::int AS items_in_stock, COALESCE(SUM(s.qty) FILTER (WHERE s.qty > 0), 0)::int AS units,
+       COALESCE(SUM(s.qty * COALESCE(s.sell_price, p.retail_price)) FILTER (WHERE s.qty > 0), 0)::bigint AS selling_value
+       ${owner ? ', COALESCE(SUM(s.qty * p.cost_price) FILTER (WHERE s.qty > 0), 0)::bigint AS cost_value' : ''}
+     FROM stock s JOIN products p ON p.id = s.product_id JOIN locations l ON l.id = s.location_id
+     WHERE p.deleted_at IS NULL AND p.track_stock GROUP BY l.name ORDER BY l.name`)).rows;
+  // items the question mentions, with quantity at every branch ("do we have Y6 LCD?")
+  const STOP = new Set(['the', 'and', 'for', 'how', 'many', 'much', 'what', 'where', 'which', 'have', 'has', 'any', 'our', 'all', 'stock', 'branch', 'branches', 'price', 'sell', 'selling', 'left', 'remain', 'remaining', 'nawa', 'akwai', 'ina', 'da', 'ne', 'ce', 'a', 'do', 'we', 'is', 'are', 'in', 'of', 'to', 'it']);
+  const words = [...new Set(String(question).toLowerCase().split(/[^a-z0-9.+\/]+/).map((w) => w.replace(/^[.\/]+|[.\/]+$/g, '')).filter((w) => w.length >= 2 && !STOP.has(w)))].slice(0, 12);
+  let matchingItems = [];
+  if (words.length) {
+    const prods = (await pool.query('SELECT id, name, brand, retail_price FROM products WHERE deleted_at IS NULL')).rows;
+    const scored = prods.map((p) => { const n = `${p.name} ${p.brand || ''}`.toLowerCase(); return { p, s: words.filter((w) => n.includes(w)).length }; })
+      .filter((x) => x.s > 0).sort((a, b) => b.s - a.s);
+    const best = scored.length ? scored[0].s : 0;
+    const pick = scored.filter((x) => x.s >= (best > 1 ? best : 1)).slice(0, 15).map((x) => x.p);
+    if (pick.length) {
+      const st = (await pool.query(
+        `SELECT s.product_id, l.name AS branch, s.qty, COALESCE(s.sell_price, p.retail_price) AS price
+         FROM stock s JOIN locations l ON l.id = s.location_id JOIN products p ON p.id = s.product_id WHERE s.product_id = ANY($1)`, [pick.map((p) => p.id)])).rows;
+      matchingItems = pick.map((p) => ({ name: p.name, brand: p.brand, byBranch: st.filter((x) => x.product_id === p.id).map((x) => ({ branch: x.branch, qty: Number(x.qty), price: Number(x.price) })) }));
+    }
+  }
   const ctx = {
-    now: now.toISOString(), branch: loc ? (await pool.query('SELECT name FROM locations WHERE id = $1', [loc])).rows[0]?.name : 'All branches',
+    now: now.toISOString(), stockTotals, matchingItems, branch: loc ? (await pool.query('SELECT name FROM locations WHERE id = $1', [loc])).rows[0]?.name : 'All branches',
     userRole: req.user.role, today: trim(today), last7Days: trim(week), last30Days: trim(month),
     debtors, lowStock: low,
   };
@@ -130,7 +154,7 @@ r.post('/ai/ask', wrap(async (req) => {
   const q = String((req.body || {}).question || '').trim();
   if (!q) throw bad('Type a question');
   if (q.length > 2000) throw bad('That question is too long');
-  const ctx = await businessContext(req);
+  const ctx = await businessContext(req, q);
   const history = Array.isArray(req.body.history) ? req.body.history.slice(-6).filter((m) => ['user', 'assistant'].includes(m.role) && typeof m.content === 'string') : [];
   const answer = await callClaude({
     system: SYSTEM,
@@ -159,4 +183,4 @@ Compatibility = phone models it fits. Leave a field "" if unsure.`,
 }));
 
 module.exports = r;
-module.exports._test = { callClaude, provider };
+module.exports._test = { callClaude, provider, businessContext };
