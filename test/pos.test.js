@@ -607,12 +607,34 @@ test('after the sale: edit invoice, faulty swap, returns to stock or faulty list
   const swap = d.find((x) => x.source === 'replace');
   await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'repaired', note: 'fixed' });
   assert.equal(await q(ids.a), a0 - 2);
-  assert.equal((await call('manager', 'PUT', `/damaged/${swap.id}`, { status: 'repaired' })).status, 400, 'cannot restock twice');
+  await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'repaired' });
+  assert.equal(await q(ids.a), a0 - 2, 'same status again never adds stock twice');
+  // it was a mistake: not repaired, it was a good return -> label changes, stock stays
+  await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'good' });
+  assert.equal(await q(ids.a), a0 - 2);
+  // and the other way: actually faulty after all -> back out of stock
+  await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'held' });
+  assert.equal(await q(ids.a), a0 - 3);
+  await ok('manager', 'PUT', `/damaged/${swap.id}`, { status: 'good' });
+  assert.equal(await q(ids.a), a0 - 2);
   await ok('manager', 'PUT', `/damaged/${d.find((x) => x.source === 'edit').id}`, { status: 'supplier', note: 'sent back to supplier' });
   // broke in the shop
   await ok('manager', 'POST', '/damaged', { productId: ids.b, qty: 1, reason: 'Dropped' });
   assert.equal(await q(ids.b), b0 - 2);
   assert.equal((await call('cashier', 'POST', '/damaged', { productId: ids.b, qty: 1 })).status, 403);
+  // fix records made by mistake
+  await ok('manager', 'POST', '/damaged', { productId: ids.b, qty: 3, reason: 'Box wet' });
+  assert.equal(await q(ids.b), b0 - 5);
+  const wet = (await ok('manager', 'GET', '/damaged?status=held')).items.find((x) => x.reason === 'Box wet');
+  assert.equal((await call('manager', 'PUT', `/damaged/${wet.id}/edit`, { qty: 4 })).status, 400, 'can only go down');
+  await ok('manager', 'PUT', `/damaged/${wet.id}/edit`, { qty: 1, reason: 'Only one was wet' });
+  assert.equal(await q(ids.b), b0 - 3, 'the 2 that were fine go back to stock');
+  assert.equal((await call('cashier', 'DELETE', `/damaged/${wet.id}`)).status, 403);
+  await ok('manager', 'DELETE', `/damaged/${wet.id}`);
+  assert.equal(await q(ids.b), b0 - 2, 'deleting puts the item back');
+  assert.ok(!(await ok('manager', 'GET', '/damaged')).items.some((x) => x.id === wet.id), 'gone from the list');
+  await ok('manager', 'DELETE', `/damaged/${swap.id}`);
+  assert.equal(await q(ids.a), a0 - 2, 'deleting a good-return record does not add stock again');
 });
 
 test('item requests between branches, with red/blue notifications', async () => {

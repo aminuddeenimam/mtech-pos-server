@@ -221,11 +221,11 @@ const myLoc = (req, q) => (req.user.role === 'owner' ? (Number(q) || null) : req
 
 r.get('/damaged', wrap(async (req) => {
   const loc = myLoc(req, req.query.locationId);
-  const status = ['held', 'supplier', 'written_off', 'repaired'].includes(req.query.status) ? req.query.status : null;
+  const status = ['held', 'supplier', 'written_off', 'repaired', 'good'].includes(req.query.status) ? req.query.status : null;
   const { rows } = await pool.query(
     `SELECT d.*, l.name AS location_name, u.name AS user_name, p.brand, p.category FROM damaged_items d
      JOIN locations l ON l.id = d.location_id LEFT JOIN users u ON u.id = d.user_id LEFT JOIN products p ON p.id = d.product_id
-     WHERE ($1::int IS NULL OR d.location_id = $1) AND ($2::text IS NULL OR d.status = $2) ORDER BY d.created_at DESC LIMIT 1000`, [loc, status]);
+     WHERE d.deleted_at IS NULL AND ($1::int IS NULL OR d.location_id = $1) AND ($2::text IS NULL OR d.status = $2) ORDER BY d.created_at DESC LIMIT 1000`, [loc, status]);
   const items = atLeast(req, 'manager') ? rows : rows.map(({ cost_price, ...x }) => x); // eslint-disable-line no-unused-vars
   return { items };
 }));
@@ -247,22 +247,63 @@ r.post('/damaged', requireRole('manager'), wrap(async (req) => {
   });
 }));
 
-// What happened to it: sent back to the supplier, written off, or repaired (goes back into stock)
+// Status of a faulty record. "repaired" and "good" (not faulty after all) are back in sellable stock;
+// "held", "supplier" and "written_off" are out of stock. Any status can be changed again to fix a mistake:
+// the stock is moved in or out to match.
+const STATUSES = ['held', 'supplier', 'written_off', 'repaired', 'good'];
+const IN_STOCK = (s) => s === 'repaired' || s === 'good';
+const LABEL = { held: 'Kept as faulty', supplier: 'Sent to supplier', written_off: 'Written off', repaired: 'Repaired', good: 'Good return (not faulty)' };
+async function damagedFor(db, req, id) {
+  const d = (await db.query('SELECT * FROM damaged_items WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [Number(id) || 0])).rows[0];
+  if (!d) throw notFound('Not found');
+  if (req.user.role !== 'owner' && d.location_id !== req.user.locationId) throw forbidden();
+  return d;
+}
+async function restock(db, req, d, change, note) {
+  if (!change || !d.product_id) return;
+  await moveStock(db, { productId: d.product_id, locationId: d.location_id, change, reason: change > 0 ? 'repaired' : 'damage', note, refType: 'damaged', refId: d.id, userId: req.user.userId });
+}
+
 r.put('/damaged/:id', requireRole('manager'), wrap(async (req) => {
   const b = req.body || {};
-  if (!['supplier', 'written_off', 'repaired', 'held'].includes(b.status)) throw bad('Choose what happened to it');
+  if (!STATUSES.includes(b.status)) throw bad('Choose what happened to it');
   return tx(async (db) => {
-    const d = (await db.query('SELECT * FROM damaged_items WHERE id = $1 FOR UPDATE', [req.params.id])).rows[0];
-    if (!d) throw notFound('Not found');
-    if (req.user.role !== 'owner' && d.location_id !== req.user.locationId) throw forbidden();
-    if (d.status === 'repaired') throw bad('This item was already repaired and put back in stock');
-    if (b.status === 'repaired' && d.product_id) {
-      await moveStock(db, { productId: d.product_id, locationId: d.location_id, change: d.qty, reason: 'repaired', note: b.note || 'Repaired', userId: req.user.userId });
+    const d = await damagedFor(db, req, req.params.id);
+    if (d.status === b.status) {
+      await db.query('UPDATE damaged_items SET status_note = $1, updated_at = now() WHERE id = $2', [String(b.note || '').slice(0, 300), d.id]);
+      return { ok: true };
     }
-    await db.query('UPDATE damaged_items SET status = $1, status_note = $2, updated_at = now() WHERE id = $3', [b.status, b.note || '', d.id]);
-    await audit(db, req, 'damaged_status', 'damaged', d.id, { status: b.status, note: b.note });
+    const was = IN_STOCK(d.status); const now = IN_STOCK(b.status);
+    if (!was && now) await restock(db, req, d, d.qty, `${LABEL[b.status]}${b.note ? ' — ' + b.note : ''}`);
+    if (was && !now) await restock(db, req, d, -d.qty, `Corrected: ${LABEL[d.status]} → ${LABEL[b.status]}`);
+    await db.query('UPDATE damaged_items SET status = $1, status_note = $2, updated_at = now() WHERE id = $3', [b.status, String(b.note || '').slice(0, 300), d.id]);
+    await audit(db, req, 'damaged_status', 'damaged', d.id, { from: d.status, to: b.status, note: b.note });
     return { ok: true };
   });
 }));
+
+// Fix a faulty record: fewer items than recorded (the rest were fine and go back to stock), or a new reason
+r.put('/damaged/:id/edit', requireRole('manager'), wrap(async (req) => {
+  const b = req.body || {};
+  return tx(async (db) => {
+    const d = await damagedFor(db, req, req.params.id);
+    const qty = b.qty == null ? d.qty : int(b.qty);
+    if (qty <= 0) throw bad('To remove all of it, delete the record instead');
+    if (qty > d.qty) throw bad(`It can only go down (from ${d.qty}). For more faulty items, add a new record.`);
+    if (qty < d.qty && !IN_STOCK(d.status)) await restock(db, req, d, d.qty - qty, `Faulty record corrected: ${d.qty} → ${qty}`);
+    await db.query('UPDATE damaged_items SET qty = $1, reason = $2, updated_at = now() WHERE id = $3', [qty, b.reason != null ? String(b.reason).slice(0, 300) : d.reason, d.id]);
+    await audit(db, req, 'damaged_edit', 'damaged', d.id, { qty: [d.qty, qty], reason: b.reason });
+    return { ok: true };
+  });
+}));
+
+// Remove a record made by mistake: items that were taken out of stock for it go back into stock
+r.delete('/damaged/:id', requireRole('manager'), wrap(async (req) => tx(async (db) => {
+  const d = await damagedFor(db, req, req.params.id);
+  if (!IN_STOCK(d.status)) await restock(db, req, d, d.qty, 'Faulty record removed (made by mistake)');
+  await db.query('UPDATE damaged_items SET deleted_at = now(), deleted_by = $1 WHERE id = $2', [req.user.userId, d.id]);
+  await audit(db, req, 'delete', 'damaged', d.id, { name: d.name, qty: d.qty, status: d.status });
+  return { ok: true };
+})));
 
 module.exports = r;

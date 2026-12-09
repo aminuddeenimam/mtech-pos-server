@@ -588,3 +588,9 @@ CREATE TABLE IF NOT EXISTS markup_payouts (
   deleted_by INTEGER REFERENCES users(id)
 );
 CREATE INDEX IF NOT EXISTS markup_payouts_loc_idx ON markup_payouts (location_id, timestamp);
+
+-- Faulty items: "good" = it was not faulty after all (a good return), back in stock; records can be edited or removed
+ALTER TABLE damaged_items DROP CONSTRAINT IF EXISTS damaged_items_status_check;
+ALTER TABLE damaged_items ADD CONSTRAINT damaged_items_status_check CHECK (status IN ('held','supplier','written_off','repaired','good'));
+ALTER TABLE damaged_items ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
+ALTER TABLE damaged_items ADD COLUMN IF NOT EXISTS deleted_by INTEGER REFERENCES users(id);
