@@ -345,6 +345,129 @@ r.put('/stock-takes/:id/count', wrap(async (req) => {
 }));
 
 // Apply: correct the stock to what was counted. body: { zeroUncounted: false }
+// Where the value of missing / extra items goes, chosen when the stock take is applied.
+//   missing: loss (shop carries it) | charge (a staff member must pay it) | separate (owner decides later)
+//   extra:   gain (shop keeps it) | offset (covers the missing value first) | separate (owner decides later)
+const SHORT_T = ['loss', 'charge', 'separate'];
+const OVER_T = ['gain', 'offset', 'separate'];
+async function settleTake(db, req, t, b) {
+  const short = money(-t.summary.shortValue); const over = money(t.summary.overValue);
+  const sh = b.shortage || {}; const ov = b.surplus || {};
+  const sT = SHORT_T.includes(sh.treatment) ? sh.treatment : 'loss';
+  const oT = OVER_T.includes(ov.treatment) ? ov.treatment : 'gain';
+  const out = [];
+  const add = async (row) => {
+    const { rows } = await db.query(
+      `INSERT INTO stock_take_settlements (stock_take_id, location_id, kind, treatment, value, amount, person_id, status, note, created_by, closed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10, CASE WHEN $8 = 'closed' THEN now() END) RETURNING *`,
+      [t.id, t.location_id, row.kind, row.treatment, row.value, row.amount, row.person || null, row.status, String(row.note || '').slice(0, 300), req.user.userId]);
+    out.push(rows[0]);
+  };
+  // extra first: it may cover part of the missing value
+  const offset = oT === 'offset' ? Math.min(over, short) : 0;
+  if (over > 0) {
+    if (oT === 'offset') {
+      await add({ kind: 'over', treatment: 'offset', value: over, amount: offset, status: 'closed', note: ov.note });
+      if (over - offset > 0) await add({ kind: 'over', treatment: 'gain', value: over, amount: money(over - offset), status: 'closed', note: 'Left over after covering the missing value' });
+    } else await add({ kind: 'over', treatment: oT, value: over, amount: over, status: oT === 'separate' ? 'open' : 'closed', note: ov.note });
+  }
+  const left = money(short - offset);
+  if (short > 0 && left > 0) {
+    let amount = left;
+    if (sT === 'charge') {
+      const pid = Number(sh.personId);
+      const person = pid && (await db.query('SELECT id, name, location_id FROM users WHERE id = $1 AND active', [pid])).rows[0];
+      if (!person) throw bad('Choose who must pay for the missing items');
+      // the amount to pay can be set (for example at selling price); never negative, at most 20x the counted value
+      if (sh.amount != null && sh.amount !== '') {
+        amount = money(Number(sh.amount));
+        if (!(amount > 0) || amount > left * 20 + 1e6) throw bad('Check the amount to be paid');
+      }
+      await add({ kind: 'short', treatment: 'charge', value: short, amount, person: person.id, status: 'open', note: sh.note });
+      await notify(db, { locationId: person.location_id, kind: 'stock_charge', level: 'action', title: `Stock take: ${person.name} to pay ₦${amount.toLocaleString('en-NG')}`, body: `For missing items in ${t.take_no}.`, link: '#/stocktake', refType: 'stock_take', refId: t.id, actorId: req.user.userId });
+    } else await add({ kind: 'short', treatment: sT, value: short, amount, status: sT === 'separate' ? 'open' : 'closed', note: sh.note });
+  }
+  return out;
+}
+
+const SETTLE_SELECT = `SELECT st.*, t.take_no, t.title, l.name AS location_name, u.name AS person_name, c.name AS created_by_name
+  FROM stock_take_settlements st JOIN stock_takes t ON t.id = st.stock_take_id JOIN locations l ON l.id = st.location_id
+  LEFT JOIN users u ON u.id = st.person_id LEFT JOIN users c ON c.id = st.created_by`;
+async function loadSettlement(db, id) {
+  const s = (await db.query(`${SETTLE_SELECT} WHERE st.id = $1`, [id])).rows[0];
+  if (!s) return null;
+  s.payments = (await db.query('SELECT p.*, u.name AS user_name FROM stock_take_settlement_payments p LEFT JOIN users u ON u.id = p.user_id WHERE settlement_id = $1 ORDER BY id', [id])).rows;
+  return s;
+}
+
+// list: managers see their branch, the owner all (or one branch); everyone sees amounts they themselves must pay
+r.get('/stock-take-settlements', wrap(async (req) => {
+  const status = ['open', 'closed'].includes(req.query.status) ? req.query.status : null;
+  const params = []; const where = [];
+  if (status) { params.push(status); where.push(`st.status = $${params.length}`); }
+  if (req.query.stockTakeId) { params.push(Number(req.query.stockTakeId)); where.push(`st.stock_take_id = $${params.length}`); }
+  if (req.user.role === 'owner') {
+    const loc = Number(req.query.locationId) || null;
+    if (loc) { params.push(loc); where.push(`st.location_id = $${params.length}`); }
+  } else if (req.user.role === 'manager') {
+    params.push(req.user.locationId, req.user.userId); where.push(`(st.location_id = $${params.length - 1} OR st.person_id = $${params.length})`);
+  } else { params.push(req.user.userId); where.push(`st.person_id = $${params.length}`); }
+  const rows = (await pool.query(`${SETTLE_SELECT} ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY st.status DESC, st.created_at DESC LIMIT 200`, params)).rows;
+  return { settlements: rows };
+}));
+
+// record money paid for missing items (manager of that branch or the owner)
+r.post('/stock-take-settlements/:id/pay', M, wrap(async (req) => tx(async (db) => {
+  const b = req.body || {};
+  const s = (await db.query('SELECT * FROM stock_take_settlements WHERE id = $1 FOR UPDATE', [Number(req.params.id) || 0])).rows[0];
+  if (!s || !mine(req, s.location_id)) throw notFound('Not found');
+  if (b.clientId) { const dup = (await db.query('SELECT id FROM stock_take_settlement_payments WHERE client_id = $1', [String(b.clientId)])).rows[0]; if (dup) return { settlement: await loadSettlement(db, s.id) }; }
+  if (s.treatment !== 'charge' || s.status !== 'open') throw bad('There is nothing to pay on this');
+  if (s.person_id === req.user.userId && req.user.role !== 'owner') throw forbidden('Another manager or the owner must record your payment');
+  const amount = money(Number(b.amount));
+  const due = money(Number(s.amount) - Number(s.paid));
+  if (!(amount > 0)) throw bad('Enter the amount paid');
+  if (amount > due + 0.001) throw bad(`Only ₦${due.toLocaleString('en-NG')} is left to pay`);
+  const method = ['cash', 'transfer', 'pos', 'deduction'].includes(b.method) ? b.method : 'cash';
+  await db.query('INSERT INTO stock_take_settlement_payments (client_id, settlement_id, amount, method, note, user_id) VALUES ($1,$2,$3,$4,$5,$6)',
+    [b.clientId ? String(b.clientId).slice(0, 64) : null, s.id, amount, method, String(b.note || '').slice(0, 200), req.user.userId]);
+  const paid = money(Number(s.paid) + amount);
+  await db.query(`UPDATE stock_take_settlements SET paid = $1, status = CASE WHEN $1 >= amount THEN 'closed' ELSE status END,
+    closed_at = CASE WHEN $1 >= amount THEN now() ELSE closed_at END WHERE id = $2`, [paid, s.id]);
+  await audit(db, req, 'pay', 'stock_take_settlement', s.id, { amount, method });
+  return { settlement: await loadSettlement(db, s.id) };
+})));
+
+// owner decides on one kept separate, or forgives / changes what is left to pay
+r.post('/stock-take-settlements/:id/decide', requireRole('owner'), wrap(async (req) => tx(async (db) => {
+  const b = req.body || {};
+  const s = (await db.query('SELECT * FROM stock_take_settlements WHERE id = $1 FOR UPDATE', [Number(req.params.id) || 0])).rows[0];
+  if (!s) throw notFound('Not found');
+  if (s.status !== 'open') throw bad('This is already settled');
+  const to = String(b.treatment || '');
+  if (s.kind === 'short') {
+    if (!['loss', 'charge'].includes(to)) throw bad('Choose: shop carries it, or someone must pay');
+    if (to === 'charge') {
+      const pid = Number(b.personId);
+      const person = pid && (await db.query('SELECT id, name, location_id FROM users WHERE id = $1 AND active', [pid])).rows[0];
+      if (!person) throw bad('Choose who must pay');
+      const amount = b.amount != null && b.amount !== '' ? money(Number(b.amount)) : money(Number(s.amount));
+      if (!(amount > Number(s.paid))) throw bad('Check the amount to be paid');
+      await db.query(`UPDATE stock_take_settlements SET treatment = 'charge', person_id = $1, amount = $2, decided_by = $3, decided_at = now() WHERE id = $4`, [person.id, amount, req.user.userId, s.id]);
+      await notify(db, { locationId: person.location_id, kind: 'stock_charge', level: 'action', title: `Stock take: ${person.name} to pay ₦${amount.toLocaleString('en-NG')}`, body: 'For missing items, decided by the owner.', link: '#/stocktake', refType: 'stock_take', refId: s.stock_take_id, actorId: req.user.userId });
+    } else {
+      // the shop carries what is still unpaid
+      await db.query(`UPDATE stock_take_settlements SET treatment = CASE WHEN paid > 0 THEN treatment ELSE 'loss' END, amount = CASE WHEN paid > 0 THEN paid ELSE amount END,
+        status = 'closed', closed_at = now(), decided_by = $1, decided_at = now(), note = CASE WHEN paid > 0 THEN trim(note || ' · rest forgiven by owner') ELSE note END WHERE id = $2`, [req.user.userId, s.id]);
+    }
+  } else {
+    if (to !== 'gain') throw bad('Extra items can only go to the shop');
+    await db.query(`UPDATE stock_take_settlements SET treatment = 'gain', status = 'closed', closed_at = now(), decided_by = $1, decided_at = now() WHERE id = $2`, [req.user.userId, s.id]);
+  }
+  await audit(db, req, 'decide', 'stock_take_settlement', s.id, { to });
+  return { settlement: await loadSettlement(db, s.id) };
+})));
+
 r.post('/stock-takes/:id/apply', M, wrap(async (req) => {
   return tx(async (db) => {
     const t = await loadTake(db, req.params.id);
@@ -365,8 +488,10 @@ r.post('/stock-takes/:id/apply', M, wrap(async (req) => {
       changed++;
     }
     await db.query("UPDATE stock_takes SET status = 'applied', applied_by = $1, applied_at = now(), updated_at = now() WHERE id = $2", [req.user.userId, t.id]);
-    await audit(db, req, 'apply', 'stock_take', t.id, { changed, net: t.summary.netValue });
-    return { stockTake: await loadTake(db, t.id), changed };
+    const final = await loadTake(db, t.id);
+    const settlements = await settleTake(db, req, final, req.body || {});
+    await audit(db, req, 'apply', 'stock_take', t.id, { changed, net: final.summary.netValue, settlements: settlements.map((x) => `${x.kind}:${x.treatment}:${x.amount}`) });
+    return { stockTake: final, changed, settlements };
   });
 }));
 

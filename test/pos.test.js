@@ -234,11 +234,58 @@ test('stock take: count, gaps, apply corrects stock; sales during count are kept
   assert.equal(view.stockTake.summary.notCounted, 1); // the cable (service not tracked)
   const ap = await ok('manager', 'POST', `/stock-takes/${id}/apply`, {});
   assert.equal(ap.changed, 1);
+  assert.deepEqual(ap.settlements.map((x) => [x.kind, x.treatment, x.status]), [['short', 'loss', 'closed']], 'by default the shop carries the missing value');
   const qty = (await ok('manager', 'GET', '/products')).products.find((x) => x.id === ids.a).qty;
   assert.equal(qty, sysA - 2 - 1);
   const hist = await ok('manager', 'GET', `/products/${ids.a}/history`);
   assert.equal(hist.movements[0].reason, 'count');
   assert.equal((await call('manager', 'PUT', `/stock-takes/${id}/count`, { lines: [{ productId: ids.a, qty: 1 }] })).status, 400);
+});
+
+test('stock take money: staff must pay, keep separate for the owner, extra covers missing', async () => {
+  const take = async (shortA, overB) => {
+    const st = await ok('manager', 'POST', '/stock-takes', { title: 'Check' });
+    const id = st.stockTake.id; const L = st.stockTake.lines;
+    const a = L.find((l) => l.product_id === ids.a).expected; const b = L.find((l) => l.product_id === ids.b).expected;
+    await ok('manager', 'PUT', `/stock-takes/${id}/count`, { lines: [{ productId: ids.a, qty: a - shortA, mode: 'set' }, { productId: ids.b, qty: b + overB, mode: 'set' }] });
+    return id;
+  };
+  // 1) missing value charged to the cashier, at a chosen amount
+  let id = await take(1, 0);
+  assert.equal((await call('manager', 'POST', `/stock-takes/${id}/apply`, { shortage: { treatment: 'charge' } })).status, 400, 'must choose who pays');
+  let ap = await ok('manager', 'POST', `/stock-takes/${id}/apply`, { shortage: { treatment: 'charge', personId: ids.cashier, amount: 20000, note: 'Screen missing' } });
+  const ch = ap.settlements.find((x) => x.kind === 'short');
+  assert.equal(ch.treatment, 'charge'); assert.equal(ch.status, 'open'); assert.equal(n(ch.amount), 20000);
+  const mineList = await ok('cashier', 'GET', '/stock-take-settlements');
+  assert.ok(mineList.settlements.some((x) => x.id === ch.id), 'the person sees what they must pay');
+  assert.equal((await call('cashier', 'POST', `/stock-take-settlements/${ch.id}/pay`, { amount: 1000 })).status, 403, 'cannot record own payment');
+  assert.equal((await call('manager', 'POST', `/stock-take-settlements/${ch.id}/pay`, { amount: 25000 })).status, 400, 'no overpaying');
+  await ok('manager', 'POST', `/stock-take-settlements/${ch.id}/pay`, { amount: 5000, method: 'cash', clientId: 'stp1' });
+  await ok('manager', 'POST', `/stock-take-settlements/${ch.id}/pay`, { amount: 5000, method: 'cash', clientId: 'stp1' }); // sent twice
+  let s1 = (await ok('manager', 'GET', '/stock-take-settlements')).settlements.find((x) => x.id === ch.id);
+  assert.equal(n(s1.paid), 5000); assert.equal(s1.status, 'open');
+  // owner forgives the rest
+  assert.equal((await call('manager', 'POST', `/stock-take-settlements/${ch.id}/decide`, { treatment: 'loss' })).status, 403, 'only the owner decides');
+  await ok('owner', 'POST', `/stock-take-settlements/${ch.id}/decide`, { treatment: 'loss' });
+  s1 = (await ok('owner', 'GET', '/stock-take-settlements')).settlements.find((x) => x.id === ch.id);
+  assert.equal(s1.status, 'closed'); assert.equal(n(s1.amount), 5000);
+  // 2) keep separate -> owner decides someone pays -> paid in full -> closed
+  id = await take(1, 0);
+  ap = await ok('manager', 'POST', `/stock-takes/${id}/apply`, { shortage: { treatment: 'separate' } });
+  const sep = ap.settlements[0];
+  assert.equal(sep.treatment, 'separate'); assert.equal(sep.status, 'open');
+  await ok('owner', 'POST', `/stock-take-settlements/${sep.id}/decide`, { treatment: 'charge', personId: ids.manager || ids.cashier });
+  const due = n((await ok('owner', 'GET', '/stock-take-settlements')).settlements.find((x) => x.id === sep.id).amount);
+  await ok('owner', 'POST', `/stock-take-settlements/${sep.id}/pay`, { amount: due, method: 'transfer' });
+  assert.equal((await ok('owner', 'GET', '/stock-take-settlements?status=open')).settlements.some((x) => x.id === sep.id), false, 'paid in full = settled');
+  // 3) extra covers the missing value
+  id = await take(1, 5);
+  ap = await ok('manager', 'POST', `/stock-takes/${id}/apply`, { shortage: { treatment: 'charge', personId: ids.cashier }, surplus: { treatment: 'offset' } });
+  const kinds = ap.settlements.map((x) => `${x.kind}:${x.treatment}`);
+  assert.ok(kinds.includes('over:offset'), kinds.join());
+  const sum = ap.stockTake.summary;
+  if (sum.overValue >= -sum.shortValue) assert.ok(!kinds.includes('short:charge'), 'nothing left to pay when extra covers it all');
+  else assert.ok(kinds.includes('short:charge'));
 });
 
 test('reports: summary, profit hidden from cashier, debtors, stock value', async () => {

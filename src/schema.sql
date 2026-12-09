@@ -541,3 +541,34 @@ CREATE TABLE IF NOT EXISTS chat_reads (
   last_read_id INTEGER NOT NULL DEFAULT 0,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Stock-take money: where the value of missing / extra items goes (kept apart from customer debts and the till)
+CREATE TABLE IF NOT EXISTS stock_take_settlements (
+  id SERIAL PRIMARY KEY,
+  stock_take_id INTEGER NOT NULL REFERENCES stock_takes(id),
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  kind TEXT NOT NULL CHECK (kind IN ('short','over')),
+  treatment TEXT NOT NULL CHECK (treatment IN ('loss','gain','charge','offset','separate')),
+  value NUMERIC(14,2) NOT NULL,              -- value found by the count
+  amount NUMERIC(14,2) NOT NULL,             -- amount this record is about (to be paid, held, written off...)
+  person_id INTEGER REFERENCES users(id),    -- who must pay (treatment = charge)
+  paid NUMERIC(14,2) NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'closed' CHECK (status IN ('open','closed')),
+  note TEXT NOT NULL DEFAULT '',
+  created_by INTEGER REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decided_by INTEGER REFERENCES users(id),
+  decided_at TIMESTAMPTZ,
+  closed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS stock_take_settlements_open_idx ON stock_take_settlements (status, location_id);
+CREATE TABLE IF NOT EXISTS stock_take_settlement_payments (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  settlement_id INTEGER NOT NULL REFERENCES stock_take_settlements(id),
+  amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+  method TEXT NOT NULL DEFAULT 'cash',
+  note TEXT NOT NULL DEFAULT '',
+  user_id INTEGER REFERENCES users(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

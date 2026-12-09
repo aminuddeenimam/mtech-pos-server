@@ -233,7 +233,7 @@ r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
 // Everything in one JSON file, so the business never depends on a single database again.
 const BACKUP_TABLES = ['locations', 'users', 'settings', 'suppliers', 'products', 'stock', 'customers', 'customer_ledger',
   'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines', 'item_requests', 'item_request_lines', 'damaged_items', 'sale_edits',
-  'stock_takes', 'stock_take_lines', 'cash_sessions', 'expenses', 'stock_movements'];
+  'stock_takes', 'stock_take_lines', 'stock_take_settlements', 'stock_take_settlement_payments', 'cash_sessions', 'expenses', 'stock_movements'];
 async function snapshot(db) {
   const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
   for (const t of BACKUP_TABLES) {
@@ -328,7 +328,7 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
     }
     if (parts.includes('customers')) done.customers = await del('DELETE FROM customers');
     if (everything && !loc) { done.chat = await del('DELETE FROM chat_messages'); await del('DELETE FROM chat_reads'); } // a fresh app starts with an empty chat
-    if (parts.includes('stocktakes')) done.stockTakes = await del('DELETE FROM stock_takes');
+    if (parts.includes('stocktakes')) { await del('DELETE FROM stock_take_settlement_payments'); await del('DELETE FROM stock_take_settlements'); done.stockTakes = await del('DELETE FROM stock_takes'); }
     if (parts.includes('transfers')) { await del('DELETE FROM item_requests'); await del("DELETE FROM notifications WHERE ref_type IN ('transfer','request')"); done.transfers = await del('DELETE FROM transfers'); }
     if (parts.includes('purchasing')) {
       done.purchaseOrders = await del('DELETE FROM purchase_orders');
