@@ -232,7 +232,7 @@ r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
 // ---------- Full backup (owner) ----------
 // Everything in one JSON file, so the business never depends on a single database again.
 const BACKUP_TABLES = ['locations', 'users', 'settings', 'suppliers', 'products', 'stock', 'customers', 'customer_ledger',
-  'sales_v2', 'sale_lines_v2', 'payments', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines', 'item_requests', 'item_request_lines', 'damaged_items', 'sale_edits',
+  'sales_v2', 'sale_lines_v2', 'payments', 'markup_payouts', 'returns', 'return_lines', 'purchase_orders', 'po_lines', 'transfers', 'transfer_lines', 'item_requests', 'item_request_lines', 'damaged_items', 'sale_edits',
   'stock_takes', 'stock_take_lines', 'stock_take_settlements', 'stock_take_settlement_payments', 'cash_sessions', 'expenses', 'stock_movements'];
 async function snapshot(db) {
   const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
@@ -320,6 +320,7 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       done.returns = await del('DELETE FROM return_lines') + await del('DELETE FROM returns');
       done.payments = await del('DELETE FROM payments');
       done.sales = await del('DELETE FROM sales_v2'); // lines cascade
+      await del('DELETE FROM markup_payouts'); // mark-up cash-outs belong to those sales
       await del('DELETE FROM expenses'); await del('DELETE FROM cash_sessions');
       await del('DELETE FROM customer_ledger');
       await db.query('UPDATE customers SET balance = 0, loyalty_points = 0, updated_at = now()');

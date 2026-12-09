@@ -2,6 +2,8 @@
 const express = require('express');
 const { pool, wrap, requireRole, atLeast, branchOf, money } = require('../lib');
 
+// Share of an invoice that has been paid (0..1), after refunds; layaway and unpaid credit count as not yet paid.
+const PAID_F = `(CASE WHEN s.status = 'completed' THEN GREATEST(0, LEAST(1, COALESCE((s.total - s.refunded_total - s.balance_due) / NULLIF(s.total - s.refunded_total, 0), 1))) ELSE 0 END)`;
 const r = express.Router();
 
 function range(req) {
@@ -98,7 +100,11 @@ async function summary(req, loc, from, to) {
     for (const c of Object.values(byCategory)) { c.revenue = 0; c.profit = 0; }
     for (const x of products) { const c = byCategory[x.category || 'Other']; c.revenue += Number(x.revenue); c.profit += Number(x.profit); }
     const pct = Number((((await pool.query("SELECT value FROM settings WHERE key = 'sales'")).rows[0] || {}).value || {}).markupCeoSharePct || 0);
-    ceoShare = { pct, amount: money(total * pct / 100) };
+    // the CEO share is earned only on the part of each invoice that has been paid
+    const earned = Number((await pool.query(
+      `SELECT COALESCE(SUM(${MK} * ${PAID_F}),0) AS m FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id
+       WHERE s.status = 'completed' AND sl.list_price IS NOT NULL AND s.timestamp >= $1 AND s.timestamp < $2 AND ${L}`, P)).rows[0].m);
+    ceoShare = { pct, amount: money(earned * pct / 100), receivable: money((total - earned) * pct / 100) };
   }
   const grossProfitOut = money(Number(totals.net_sales) - cost);
   const out = {
@@ -112,7 +118,7 @@ async function summary(req, loc, from, to) {
       ...(showMoney ? {
         cost, grossProfit: grossProfitOut, marginPct: Number(totals.net_sales) ? Math.round((grossProfitOut / Number(totals.net_sales)) * 1000) / 10 : 0,
         expenses: money(expenses), netProfit: money(grossProfitOut - expenses + (ceoShare ? ceoShare.amount : 0)),
-        ...(ceoShare ? { ceoSharePct: ceoShare.pct, ceoShare: ceoShare.amount, atOwnerPrice: true } : {}),
+        ...(ceoShare ? { ceoSharePct: ceoShare.pct, ceoShare: ceoShare.amount, ceoShareReceivable: ceoShare.receivable, atOwnerPrice: true } : {}),
       } : {}),
     },
     moneyIn: money_in,
@@ -134,17 +140,22 @@ r.get('/reports/summary', wrap(async (req) => {
 
 // Mark-up: selling above (or below) the owner's set price, and the gap to the wholesale price.
 // Per line: markup = (price actually charged per unit - owner's price) x qty kept (returns excluded).
+// Mark-up is EARNED only on the part of an invoice that has been paid; the unpaid part is RECEIVABLE mark-up.
+// Layaway (goods not yet handed over) is all receivable until it is completed.
 r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
   const { from, to } = range(req);
   const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
   const P = [from, to, loc];
   const base = `FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id
-     WHERE s.status = 'completed' AND sl.list_price IS NOT NULL AND s.timestamp >= $1 AND s.timestamp < $2
+     WHERE s.status IN ('completed','layaway') AND sl.list_price IS NOT NULL AND s.timestamp >= $1 AND s.timestamp < $2
        AND ($3::int IS NULL OR s.location_id = $3)`;
-  const m = `((sl.line_total / NULLIF(sl.qty,0)) - sl.list_price) * (sl.qty - sl.returned_qty)`;
+  const full = `((sl.line_total / NULLIF(sl.qty,0)) - sl.list_price) * (sl.qty - sl.returned_qty)`; // whole invoice, paid or not
+  const m = `(${full}) * ${PAID_F}`;                                                                  // earned (paid part)
+  const rcv = `(${full}) * (1 - ${PAID_F})`;                                                           // receivable (unpaid part)
   const w = `CASE WHEN sl.wholesale_price > 0 THEN ((sl.line_total / NULLIF(sl.qty,0)) - sl.wholesale_price) * (sl.qty - sl.returned_qty) ELSE 0 END`;
   const cols = `COALESCE(SUM(GREATEST(${m},0)),0) AS markup_up, COALESCE(SUM(LEAST(${m},0)),0) AS markup_down,
                 COALESCE(SUM(${m}),0) AS markup_net, COALESCE(SUM(${w}),0) AS over_wholesale,
+                COALESCE(SUM(GREATEST(${rcv},0)),0) AS receivable_up, COALESCE(SUM(${rcv}),0) AS receivable_net,
                 COUNT(*) FILTER (WHERE ${m} > 0)::int AS lines_above, COUNT(*) FILTER (WHERE ${m} < 0)::int AS lines_below,
                 COALESCE(SUM(sl.qty - sl.returned_qty),0)::int AS qty, COALESCE(SUM(sl.line_total),0) AS revenue`;
   const totals = (await pool.query(`SELECT ${cols} ${base}`, P)).rows[0];
@@ -153,11 +164,12 @@ r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
   if (req.user.role === 'owner') {
     // the owner does not see branch mark-up — only the CEO share it produces
     const br = (await pool.query(
-      `SELECT l.id, l.name, COALESCE(SUM(GREATEST(${m},0)),0) AS up ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN locations l ON l.id = s.location_id')} GROUP BY l.id ORDER BY l.id`, P)).rows;
+      `SELECT l.id, l.name, COALESCE(SUM(GREATEST(${m},0)),0) AS up, COALESCE(SUM(GREATEST(${rcv},0)),0) AS rcv ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id JOIN locations l ON l.id = s.location_id')} GROUP BY l.id ORDER BY l.id`, P)).rows;
     const days = (await pool.query(
       `SELECT to_char(date_trunc('day', s.timestamp AT TIME ZONE 'Africa/Lagos'), 'YYYY-MM-DD') AS day, COALESCE(SUM(GREATEST(${m},0)),0) AS up ${base} GROUP BY 1 ORDER BY 1`, P)).rows;
-    const branchesOut = br.map((b) => ({ id: b.id, name: b.name, ceo_share: money(Number(b.up) * share / 100) }));
+    const branchesOut = br.map((b) => ({ id: b.id, name: b.name, ceo_share: money(Number(b.up) * share / 100), ceo_share_receivable: money(Number(b.rcv) * share / 100) }));
     return { from, to, ownerView: true, ceoSharePct: share, ceoShare: money(branchesOut.reduce((a, b) => a + b.ceo_share, 0)),
+      ceoShareReceivable: money(branchesOut.reduce((a, b) => a + b.ceo_share_receivable, 0)),
       branches: branchesOut, byDay: days.map((d) => ({ day: d.day, ceo_share: money(Number(d.up) * share / 100) })) };
   }
   const staff = (await pool.query(
@@ -176,12 +188,14 @@ r.get('/reports/markup', requireRole('manager'), wrap(async (req) => {
   )).rows;
   const below = (await pool.query(
     `SELECT s.id AS sale_id, s.receipt_no, s.timestamp, u.name AS staff, sl.name, sl.qty, sl.list_price,
-            ROUND(sl.line_total / NULLIF(sl.qty,0), 2) AS sold_at, ${m} AS markup
-     ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id LEFT JOIN users u ON u.id = s.user_id')} AND ${m} < 0
-     ORDER BY ${m} LIMIT 50`, P
+            ROUND(sl.line_total / NULLIF(sl.qty,0), 2) AS sold_at, ${full} AS markup
+     ${base.replace('JOIN sales_v2 s ON s.id = sl.sale_id', 'JOIN sales_v2 s ON s.id = sl.sale_id LEFT JOIN users u ON u.id = s.user_id')} AND ${full} < 0
+     ORDER BY ${full} LIMIT 50`, P
   )).rows;
   const ceo = money(Number(totals.markup_up) * share / 100);
-  return { from, to, ceoSharePct: share, totals: { ...totals, ceo_share: ceo, branch_keeps: money(Number(totals.markup_net) - ceo) }, staff, products, branches, byDay, belowOwnerPrice: below };
+  const ceoR = money(Number(totals.receivable_up) * share / 100);
+  return { from, to, ceoSharePct: share, totals: { ...totals, ceo_share: ceo, branch_keeps: money(Number(totals.markup_net) - ceo),
+    ceo_share_receivable: ceoR, branch_receivable: money(Number(totals.receivable_net) - ceoR) }, staff, products, branches, byDay, belowOwnerPrice: below };
 }));
 
 // Money received: every payment in (sales, part payments of debts, layaway deposits) minus refunds,
@@ -384,4 +398,5 @@ r.get('/reports/stock-movements', requireRole('manager'), wrap(async (req) => {
 }));
 
 module.exports = r;
+module.exports.PAID_F = PAID_F;
 module.exports.summary = summary;

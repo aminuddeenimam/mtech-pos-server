@@ -572,3 +572,19 @@ CREATE TABLE IF NOT EXISTS stock_take_settlement_payments (
   user_id INTEGER REFERENCES users(id),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Mark-up cash-outs: money taken out of a branch's earned mark-up, for the owner (CEO share) or for the shop (occupant)
+CREATE TABLE IF NOT EXISTS markup_payouts (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  party TEXT NOT NULL CHECK (party IN ('owner','branch')),
+  amount NUMERIC(14,2) NOT NULL CHECK (amount > 0),
+  method TEXT NOT NULL DEFAULT 'cash',
+  note TEXT NOT NULL DEFAULT '',
+  user_id INTEGER REFERENCES users(id),
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at TIMESTAMPTZ,
+  deleted_by INTEGER REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS markup_payouts_loc_idx ON markup_payouts (location_id, timestamp);

@@ -21,6 +21,7 @@ async function call(who, method, path, body) {
   return { status: res.status, ...data };
 }
 const ok = async (...a) => { const r = await call(...a); assert.ok(r.status < 300, `${a[1]} ${a[2]} -> ${r.status} ${r.error || ''}`); return r; };
+const money2 = (x) => Math.round(x * 100) / 100;
 const n = Number;
 
 test.before(async () => {
@@ -373,6 +374,47 @@ test('mark-up: selling above/below owner price, staff share', async () => {
   const own = await ok('owner', 'GET', '/reports/summary?locationId=1');
   assert.equal(Math.round(mgr.totals.netSales - own.totals.netSales), 1500);
   assert.equal(own.totals.ceoShare, 750);
+});
+
+test('mark-up is earned only when the invoice is paid; receivable mark-up; cash-outs for owner and shop', async () => {
+  const pid = (await ok('manager', 'GET', '/products')).products.find((p) => p.name === 'Markup test item').id;
+  const before = await ok('manager', 'GET', '/reports/markup');
+  const bal0 = (await ok('manager', 'GET', '/markup/balance')).branches[0];
+  const cust = await ok('cashier2', 'POST', '/customers', { name: 'Credit Kabiru' });
+  // 2 at 3,000 (owner price 2,000) = +2,000 mark-up, sold fully on credit
+  await ok('cashier2', 'POST', '/sales', { clientId: 'mkc1', customerId: cust.customer.id, lines: [{ productId: pid, qty: 2, unitPrice: 3000 }], payments: [] });
+  let r = await ok('manager', 'GET', '/reports/markup');
+  assert.equal(Number(r.totals.markup_net) - Number(before.totals.markup_net), 0, 'nothing earned while unpaid');
+  assert.equal(Number(r.totals.receivable_net) - Number(before.totals.receivable_net), 2000, 'all of it receivable');
+  assert.equal(r.totals.ceo_share_receivable - before.totals.ceo_share_receivable, 1000, '50% share of the receivable');
+  // customer pays half the invoice -> half the mark-up is earned
+  await ok('cashier2', 'POST', `/customers/${cust.customer.id}/payments`, { method: 'cash', amount: 3000 });
+  r = await ok('manager', 'GET', '/reports/markup');
+  assert.equal(Number(r.totals.markup_net) - Number(before.totals.markup_net), 1000);
+  assert.equal(Number(r.totals.receivable_net) - Number(before.totals.receivable_net), 1000);
+  const o = await ok('owner', 'GET', '/reports/markup');
+  assert.ok(o.ceoShareReceivable >= 500, 'owner sees his receivable share');
+  // balances: owner side +500 earned, shop side +500 earned
+  let bal = (await ok('manager', 'GET', '/markup/balance')).branches[0];
+  assert.equal(bal.owner.earned - bal0.owner.earned, 500); assert.equal(bal.branch.earned - bal0.branch.earned, 500);
+  const ownerAvail = bal.owner.available; const shopAvail = bal.branch.available;
+  // cash out: never more than available
+  assert.equal((await call('manager', 'POST', '/markup/payouts', { party: 'owner', amount: ownerAvail + 1 })).status, 400);
+  await ok('manager', 'POST', '/markup/payouts', { clientId: 'mp1', party: 'owner', amount: 500, method: 'transfer', note: 'Weekly to CEO' });
+  await ok('manager', 'POST', '/markup/payouts', { clientId: 'mp1', party: 'owner', amount: 500 }); // sent twice = once
+  await ok('manager', 'POST', '/markup/payouts', { party: 'branch', amount: 200, method: 'cash' });
+  bal = (await ok('manager', 'GET', '/markup/balance')).branches[0];
+  assert.equal(bal.owner.available, money2(ownerAvail - 500)); assert.equal(bal.branch.available, money2(shopAvail - 200));
+  // the owner sees only his side and his cash-outs; cannot cash out the shop's side
+  const ob = await ok('owner', 'GET', '/markup/balance?locationId=1');
+  assert.equal(ob.branches[0].branch, undefined); assert.equal(ob.totals.branch, undefined);
+  assert.ok((await ok('owner', 'GET', '/markup/payouts')).payouts.every((p) => p.party === 'owner'));
+  assert.equal((await call('owner', 'POST', '/markup/payouts', { locationId: 1, party: 'branch', amount: 1 })).status, 403);
+  assert.equal((await call('cashier2', 'GET', '/markup/balance')).status, 403);
+  // undo a wrong entry
+  const mine = (await ok('manager', 'GET', '/markup/payouts')).payouts.find((p) => p.party === 'branch' && Number(p.amount) === 200);
+  await ok('manager', 'DELETE', `/markup/payouts/${mine.id}`);
+  assert.equal((await ok('manager', 'GET', '/markup/balance')).branches[0].branch.available, money2(shopAvail));
 });
 
 test('backup: owner only, all tables, no password hashes', async () => {

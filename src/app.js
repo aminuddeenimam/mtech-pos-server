@@ -67,6 +67,7 @@ app.use('/api', require('./routes/sales'));
 app.use('/api', require('./routes/aftersale')); // edit invoice, faulty swap, faulty items
 app.use('/api', require('./routes/requests')); // item requests between branches, notifications
 app.use('/api', require('./routes/chat')); // staff chat (all branches)
+app.use('/api', require('./routes/markup')); // mark-up balances and cash-outs
 app.use('/api', require('./routes/customers'));
 app.use('/api', require('./routes/till'));
 app.use('/api', require('./routes/reports'));
