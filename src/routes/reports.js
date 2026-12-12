@@ -429,7 +429,47 @@ r.get('/reports/stock-by-type', wrap(async (req) => {
 }));
 
 // Zakat: what the business holds that zakat is counted on (owner only). Cash, bank and debts owed are entered by the owner.
-r.get('/reports/zakat', requireRole('owner'), wrap(async () => {
+// Live gold & silver prices in naira per gram (world spot price in US dollars x today's dollar rate), kept 6 hours.
+// Sources: api.gold-api.com (spot price per troy ounce) and open.er-api.com (USD -> NGN). Both free, no key.
+const TROY_OZ_G = 31.1034768;
+let metalCache = null;
+async function fetchJSON(url) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 8000);
+  try { const r = await fetch(url, { signal: ctl.signal, headers: { accept: 'application/json' } }); if (!r.ok) throw new Error(String(r.status)); return await r.json(); } finally { clearTimeout(t); }
+}
+async function metalPrices(force = false) {
+  if (!force && metalCache && Date.now() - metalCache.fetched < 6 * 3600e3) return metalCache;
+  try {
+    const [g, s, fx] = await Promise.all([fetchJSON('https://api.gold-api.com/price/XAU'), fetchJSON('https://api.gold-api.com/price/XAG').catch(() => null), fetchJSON('https://open.er-api.com/v6/latest/USD')]);
+    const ngn = Number(fx && fx.rates && fx.rates.NGN); const goldUsd = Number(g && g.price); const silverUsd = Number(s && s.price);
+    if (!(ngn > 0) || !(goldUsd > 0)) throw new Error('bad data');
+    metalCache = {
+      fetched: Date.now(), at: new Date().toISOString(), usdNgn: money(ngn), goldUsdOz: money(goldUsd),
+      goldNgnGram: money(goldUsd * ngn / TROY_OZ_G), silverNgnGram: silverUsd > 0 ? money(silverUsd * ngn / TROY_OZ_G) : null,
+      priceTime: g.updatedAt || null, fxTime: fx.time_last_update_utc || null, sources: ['api.gold-api.com', 'open.er-api.com'],
+    };
+  } catch (e) {
+    if (!metalCache) return { error: 'Live gold price not available right now — type it in' };
+    return { ...metalCache, stale: true };
+  }
+  return metalCache;
+}
+
+r.get('/reports/zakat', requireRole('owner'), wrap(async (req) => {
+  const live = await metalPrices(req.query.refresh === '1');
+  // goods sent between branches and not yet received (out of one branch's stock, not yet in the other's)
+  const transit = (await pool.query(
+    `SELECT COALESCE(SUM(tl.qty * COALESCE(tl.unit_price, p.retail_price)),0) AS owner_value, COALESCE(SUM(tl.qty * p.cost_price),0) AS cost_value,
+            COALESCE(SUM(tl.qty * COALESCE(NULLIF(p.wholesale_price,0), p.retail_price)),0) AS wholesale_value, COALESCE(SUM(tl.qty),0)::int AS units
+     FROM transfer_lines tl JOIN transfers t ON t.id = tl.transfer_id AND t.status = 'sent' JOIN products p ON p.id = tl.product_id`)).rows[0];
+  // cash the tills that are open now should hold
+  const { sessionReport } = require('./till');
+  const open = (await pool.query("SELECT cs.*, l.name AS location_name FROM cash_sessions cs JOIN locations l ON l.id = cs.location_id WHERE cs.status = 'open'")).rows;
+  const tills = [];
+  for (const s0 of open) tills.push({ branch: s0.location_name, expectedCash: (await sessionReport(pool, s0)).expectedCash });
+  // faulty items kept in the shop (not for sale — left out of zakat, shown for information)
+  const faulty = (await pool.query(`SELECT COALESCE(SUM(qty),0)::int AS units FROM damaged_items WHERE status = 'held' AND deleted_at IS NULL`)).rows[0];
+
   const stock = (await pool.query(
     `SELECT COALESCE(SUM(GREATEST(s.qty,0) * p.retail_price),0) AS owner_value, COALESCE(SUM(GREATEST(s.qty,0) * p.cost_price),0) AS cost_value,
             COALESCE(SUM(GREATEST(s.qty,0) * COALESCE(NULLIF(p.wholesale_price,0), p.retail_price)),0) AS wholesale_value,
@@ -445,6 +485,10 @@ r.get('/reports/zakat', requireRole('owner'), wrap(async () => {
   return {
     stock: { ownerValue: money(stock.owner_value), costValue: money(stock.cost_value), wholesaleValue: money(stock.wholesale_value), units: stock.units, missingCost: stock.missing_cost },
     receivables: { recent: money(owed.recent), old: money(owed.old) },
+    transit: { ownerValue: money(transit.owner_value), costValue: money(transit.cost_value), wholesaleValue: money(transit.wholesale_value), units: transit.units },
+    tills: { total: money(tills.reduce((a, t) => a + t.expectedCash, 0)), open: tills },
+    faultyUnits: faulty.units,
+    live,
     saved: settings ? settings.value : null,
   };
 }));
@@ -455,7 +499,11 @@ r.put('/reports/zakat', requireRole('owner'), wrap(async (req) => {
   const num = (x) => { const v = Number(x); return Number.isFinite(v) && v >= 0 && v < 1e13 ? money(v) : 0; };
   const value = { goldPrice: num(b.goldPrice), cash: num(b.cash), bank: num(b.bank), other: num(b.other), payables: num(b.payables),
     basis: ['owner', 'cost', 'wholesale'].includes(b.basis) ? b.basis : 'owner', includeOld: !!b.includeOld,
-    hawlDate: /^\d{4}-\d{2}-\d{2}$/.test(String(b.hawlDate || '')) ? b.hawlDate : null, savedAt: new Date().toISOString() };
+    hawlDate: /^\d{4}-\d{2}-\d{2}$/.test(String(b.hawlDate || '')) ? b.hawlDate : null,
+    useLive: b.useLive !== false, nisabBy: b.nisabBy === 'silver' ? 'silver' : 'gold', useTills: b.useTills !== false,
+    // the owner's own extra lines: things the business owns (+) or owes / must pay (−)
+    lines: (Array.isArray(b.lines) ? b.lines : []).slice(0, 50).map((l) => ({ name: String(l.name || '').slice(0, 80), amount: num(l.amount), kind: l.kind === 'owe' ? 'owe' : 'own' })).filter((l) => l.name || l.amount),
+    savedAt: new Date().toISOString() };
   await pool.query(`INSERT INTO settings (key, value) VALUES ('zakat', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [value]);
   return { saved: value };
 }));

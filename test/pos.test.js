@@ -822,6 +822,11 @@ test('stock by type across branches; zakat figures private to the owner', async 
   assert.equal((await ok('cashier', 'GET', '/reports/stock-by-type')).types.every((x) => x.cost_value === undefined), true);
   const z = await ok('owner', 'GET', '/reports/zakat');
   assert.ok(z.stock.ownerValue >= 0 && 'recent' in z.receivables);
+  assert.ok(z.live && (z.live.goldNgnGram > 0 || z.live.error), 'live gold price or a clear message');
+  assert.ok('total' in z.tills && 'units' in z.transit);
+  await ok('owner', 'PUT', '/reports/zakat', { lines: [{ name: 'Generator for sale', amount: 300000, kind: 'own' }, { name: 'Rent due', amount: 450000, kind: 'owe' }, { name: '', amount: 0 }], nisabBy: 'silver' });
+  const zs = (await ok('owner', 'GET', '/reports/zakat')).saved;
+  assert.equal(zs.lines.length, 2, 'empty lines dropped'); assert.equal(zs.lines[1].kind, 'owe'); assert.equal(zs.nisabBy, 'silver');
   await ok('owner', 'PUT', '/reports/zakat', { goldPrice: 150000, cash: 2000000, bank: 5000000, payables: 1000000, basis: 'cost', hawlDate: '2026-03-01' });
   assert.equal((await ok('owner', 'GET', '/reports/zakat')).saved.bank, 5000000);
   assert.equal((await call('manager', 'GET', '/reports/zakat')).status, 403);

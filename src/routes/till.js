@@ -206,3 +206,4 @@ r.delete('/expenses/:id', requireRole('manager'), wrap(async (req) => {
 }));
 
 module.exports = r;
+module.exports.sessionReport = sessionReport;
