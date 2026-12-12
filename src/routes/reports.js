@@ -383,7 +383,19 @@ r.get('/reports/stock', wrap(async (req) => {
      WHERE ($1::int IS NULL OR l.id = $1) GROUP BY l.id ORDER BY l.id`, [loc]
   );
   const showCost = atLeast(req, 'manager');
-  return { branches: rows.map((x) => (showCost ? x : { ...x, cost_value: undefined })) };
+  // grand total over the branches in view: distinct items, pieces, value
+  const t = (await pool.query(
+    `SELECT COUNT(DISTINCT s.product_id) FILTER (WHERE s.qty > 0)::int AS items_in_stock,
+            COALESCE(SUM(GREATEST(s.qty,0)),0)::int AS units,
+            COALESCE(SUM(GREATEST(s.qty,0) * p.cost_price),0) AS cost_value,
+            COALESCE(SUM(GREATEST(s.qty,0) * p.retail_price),0) AS retail_value,
+            (SELECT COUNT(*)::int FROM products WHERE deleted_at IS NULL AND active) AS catalog_items
+     FROM stock s JOIN products p ON p.id = s.product_id AND p.deleted_at IS NULL AND p.track_stock
+     JOIN locations l ON l.id = s.location_id AND l.active
+     WHERE ($1::int IS NULL OR s.location_id = $1)`, [loc])).rows[0];
+  const totals = { ...t, branches: rows.length };
+  if (!showCost) delete totals.cost_value;
+  return { branches: rows.map((x) => (showCost ? x : { ...x, cost_value: undefined })), totals };
 }));
 
 r.get('/reports/stock-movements', requireRole('manager'), wrap(async (req) => {

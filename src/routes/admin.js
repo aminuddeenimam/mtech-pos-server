@@ -11,6 +11,8 @@ const publicUser = (u) => ({
   id: u.id, name: u.name, username: u.username, role: u.role,
   locationId: u.location_id, phone: u.phone || '', commissionRate: Number(u.commission_rate || 0), active: u.active,
   mustChangePassword: Boolean(u.must_change_password),
+  hasPhoto: Boolean(u.photo), photoAt: u.photo_at || null,
+  staffNo: `MT-${String(u.id).padStart(4, '0')}`, since: u.created_at || null,
 });
 
 // ---------- Sign-in, with protection against password guessing ----------
@@ -60,6 +62,7 @@ r.use(authMiddleware);
 // Viewers (shop members) may only look items up: selling price and availability. Everything else is refused here.
 const VIEWER_ALLOWED = [['GET', /^\/auth\/me$/], ['POST', /^\/auth\/change-password$/], ['GET', /^\/locations$/],
   ['GET', /^\/sync\/pull$/], ['GET', /^\/products$/], ['GET', /^\/products\/lookup$/],
+  ['GET', /^\/auth\/me$/], ['PUT', /^\/auth\/me\/photo$/], ['GET', /^\/users\/\d+\/photo$/],
   ['GET', /^\/chat$/], ['GET', /^\/chat\/unread$/], ['POST', /^\/chat$/], ['POST', /^\/chat\/read$/], ['DELETE', /^\/chat\/\d+$/]];
 r.use((req, res, next) => {
   if (req.user.role !== 'viewer') return next();
@@ -71,6 +74,27 @@ r.get('/auth/me', wrap(async (req) => {
   const { rows } = await pool.query('SELECT * FROM users WHERE id = $1', [req.user.userId]);
   if (!rows[0] || !rows[0].active) throw notFound('User not found');
   return { user: publicUser(rows[0]) };
+}));
+
+// Profile picture: everyone sets (or removes) their own. Small JPEG/PNG/WebP only.
+const PHOTO_RE = /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+r.put('/auth/me/photo', wrap(async (req) => {
+  const photo = (req.body || {}).photo;
+  if (photo === null || photo === '') {
+    await pool.query('UPDATE users SET photo = NULL, photo_at = now() WHERE id = $1', [req.user.userId]);
+    return { ok: true, hasPhoto: false };
+  }
+  if (typeof photo !== 'string' || !PHOTO_RE.test(photo)) throw bad('Choose a JPG or PNG picture');
+  if (photo.length > 400000) throw bad('The picture is too big');
+  await pool.query('UPDATE users SET photo = $1, photo_at = now() WHERE id = $2', [photo, req.user.userId]);
+  await audit(pool, req, 'photo', 'user', req.user.userId, {});
+  return { ok: true, hasPhoto: true };
+}));
+// anyone signed in can see a colleague's picture (chat, staff list, ID cards)
+r.get('/users/:id/photo', wrap(async (req) => {
+  const u = (await pool.query('SELECT photo, photo_at FROM users WHERE id = $1', [Number(req.params.id) || 0])).rows[0];
+  if (!u) throw notFound('Not found');
+  return { photo: u.photo || null, photoAt: u.photo_at || null };
 }));
 
 r.post('/auth/change-password', wrap(async (req) => {

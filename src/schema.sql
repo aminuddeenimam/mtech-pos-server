@@ -594,3 +594,7 @@ ALTER TABLE damaged_items DROP CONSTRAINT IF EXISTS damaged_items_status_check;
 ALTER TABLE damaged_items ADD CONSTRAINT damaged_items_status_check CHECK (status IN ('held','supplier','written_off','repaired','good'));
 ALTER TABLE damaged_items ADD COLUMN IF NOT EXISTS deleted_at TIMESTAMPTZ;
 ALTER TABLE damaged_items ADD COLUMN IF NOT EXISTS deleted_by INTEGER REFERENCES users(id);
+
+-- Profile picture (each person sets their own; small JPEG data URL) — used in chat and on staff ID cards
+ALTER TABLE users ADD COLUMN IF NOT EXISTS photo TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_at TIMESTAMPTZ;

@@ -798,6 +798,22 @@ test('staff chat: one room for all branches, unread dot, safe text, owner can re
   assert.equal(last.status, 400, 'no flooding');
 });
 
+test('profile picture: own only, image only, small; stock totals across branches', async () => {
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  await ok('cashier', 'PUT', '/auth/me/photo', { photo: png });
+  const me = await ok('cashier', 'GET', '/auth/me');
+  assert.equal(me.user.hasPhoto, true); assert.match(me.user.staffNo, /^MT-\d{4}$/);
+  assert.equal((await ok('manager', 'GET', `/users/${me.user.id}/photo`)).photo, png, 'colleagues can see it');
+  assert.equal((await call('cashier', 'PUT', '/auth/me/photo', { photo: 'data:text/html;base64,PGgxPg==' })).status, 400, 'only pictures');
+  assert.equal((await call('cashier', 'PUT', '/auth/me/photo', { photo: 'data:image/png;base64,' + 'A'.repeat(500000) })).status, 400, 'not too big');
+  await ok('cashier', 'PUT', '/auth/me/photo', { photo: null });
+  assert.equal((await ok('cashier', 'GET', '/auth/me')).user.hasPhoto, false);
+  const st = await ok('owner', 'GET', '/reports/stock');
+  assert.ok(st.totals.units >= 0 && st.totals.items_in_stock >= 0 && 'cost_value' in st.totals);
+  assert.equal(st.totals.units, st.branches.reduce((a, b) => a + b.units, 0), 'total = sum of branches');
+  assert.equal((await ok('cashier', 'GET', '/reports/stock')).totals.cost_value, undefined, 'cashier sees no cost');
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

@@ -7,7 +7,7 @@ const { pool, wrap, bad, notFound, forbidden, audit } = require('../lib');
 const r = express.Router();
 const MAX = 1000;
 const SELECT = `SELECT m.id, m.client_id, m.user_id, m.body, m.created_at, m.deleted_at,
-    u.name AS user_name, u.role AS user_role, l.name AS location_name
+    u.name AS user_name, u.role AS user_role, u.photo_at AS user_photo_at, (u.photo IS NOT NULL) AS user_has_photo, l.name AS location_name
   FROM chat_messages m JOIN users u ON u.id = m.user_id LEFT JOIN locations l ON l.id = m.location_id`;
 const view = (m) => (m.deleted_at ? { ...m, body: '' } : m);
 
