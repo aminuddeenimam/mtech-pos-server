@@ -24,7 +24,7 @@ r.get('/sync/pull', wrap(async (req) => {
     pool.query('SELECT * FROM customers WHERE updated_at > $1', [s]),
     pool.query('SELECT * FROM suppliers WHERE updated_at > $1', [s]),
     pool.query('SELECT * FROM locations ORDER BY id'),
-    pool.query('SELECT key, value FROM settings'),
+    pool.query("SELECT key, value FROM settings WHERE key NOT IN ('zakat')"), // private owner figures never go to devices
     pool.query('SELECT id, name, role, location_id, active FROM users'),
   ]);
   // A branch's selling prices are its own business: only that branch's staff receive them

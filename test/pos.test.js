@@ -814,6 +814,22 @@ test('profile picture: own only, image only, small; stock totals across branches
   assert.equal((await ok('cashier', 'GET', '/reports/stock')).totals.cost_value, undefined, 'cashier sees no cost');
 });
 
+test('stock by type across branches; zakat figures private to the owner', async () => {
+  const t = await ok('owner', 'GET', '/reports/stock-by-type');
+  const st = await ok('owner', 'GET', '/reports/stock');
+  assert.equal(t.types.reduce((a, x) => a + x.units, 0), st.totals.units, 'types add up to total pieces');
+  for (const x of t.types) assert.equal(Object.values(x.byBranch).reduce((a, b) => a + b.units, 0), x.units, 'branches add up per type');
+  assert.equal((await ok('cashier', 'GET', '/reports/stock-by-type')).types.every((x) => x.cost_value === undefined), true);
+  const z = await ok('owner', 'GET', '/reports/zakat');
+  assert.ok(z.stock.ownerValue >= 0 && 'recent' in z.receivables);
+  await ok('owner', 'PUT', '/reports/zakat', { goldPrice: 150000, cash: 2000000, bank: 5000000, payables: 1000000, basis: 'cost', hawlDate: '2026-03-01' });
+  assert.equal((await ok('owner', 'GET', '/reports/zakat')).saved.bank, 5000000);
+  assert.equal((await call('manager', 'GET', '/reports/zakat')).status, 403);
+  assert.equal((await call('manager', 'PUT', '/reports/zakat', { cash: 1 })).status, 403);
+  assert.equal((await ok('cashier', 'GET', '/settings')).settings.zakat, undefined, 'staff never see the zakat figures');
+  assert.equal((await ok('cashier', 'GET', '/sync/pull')).settings.zakat, undefined);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);

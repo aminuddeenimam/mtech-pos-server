@@ -237,7 +237,7 @@ r.put('/users/:id', requireRole('manager'), wrap(async (req) => {
 
 // ---------- Settings ----------
 r.get('/settings', wrap(async () => {
-  const { rows } = await pool.query('SELECT key, value FROM settings');
+  const { rows } = await pool.query("SELECT key, value FROM settings WHERE key NOT IN ('zakat')"); // owner's zakat figures stay private
   return { settings: Object.fromEntries(rows.map((x) => [x.key, x.value])) };
 }));
 

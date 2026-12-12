@@ -398,6 +398,68 @@ r.get('/reports/stock', wrap(async (req) => {
   return { branches: rows.map((x) => (showCost ? x : { ...x, cost_value: undefined })), totals };
 }));
 
+// Stock by type (category): items and pieces per branch, all branches together (owner) or one branch (manager)
+r.get('/reports/stock-by-type', wrap(async (req) => {
+  const loc = req.user.role === 'owner' ? (Number(req.query.locationId) || null) : req.user.locationId;
+  const showCost = atLeast(req, 'manager');
+  const rows = (await pool.query(
+    `SELECT COALESCE(NULLIF(TRIM(p.category), ''), 'Other') AS type, s.location_id,
+            COUNT(DISTINCT s.product_id) FILTER (WHERE s.qty > 0)::int AS items,
+            COALESCE(SUM(GREATEST(s.qty,0)),0)::int AS units,
+            COALESCE(SUM(GREATEST(s.qty,0) * p.retail_price),0) AS retail_value,
+            COALESCE(SUM(GREATEST(s.qty,0) * p.cost_price),0) AS cost_value
+     FROM stock s JOIN products p ON p.id = s.product_id AND p.deleted_at IS NULL AND p.track_stock
+     JOIN locations l ON l.id = s.location_id AND l.active
+     WHERE ($1::int IS NULL OR s.location_id = $1) GROUP BY 1, 2`, [loc])).rows;
+  const totals = (await pool.query(
+    `SELECT COALESCE(NULLIF(TRIM(p.category), ''), 'Other') AS type, COUNT(DISTINCT s.product_id) FILTER (WHERE s.qty > 0)::int AS items
+     FROM stock s JOIN products p ON p.id = s.product_id AND p.deleted_at IS NULL AND p.track_stock JOIN locations l ON l.id = s.location_id AND l.active
+     WHERE ($1::int IS NULL OR s.location_id = $1) GROUP BY 1`, [loc])).rows;
+  const branches = (await pool.query('SELECT id, name FROM locations WHERE active AND ($1::int IS NULL OR id = $1) ORDER BY id', [loc])).rows;
+  const types = {};
+  for (const r0 of rows) {
+    const t = types[r0.type] || (types[r0.type] = { type: r0.type, items: 0, units: 0, retail_value: 0, cost_value: 0, byBranch: {} });
+    t.units += r0.units; t.retail_value += Number(r0.retail_value); t.cost_value += Number(r0.cost_value);
+    t.byBranch[r0.location_id] = { items: r0.items, units: r0.units };
+  }
+  for (const t0 of totals) if (types[t0.type]) types[t0.type].items = t0.items;
+  const list = Object.values(types).map((t) => ({ ...t, retail_value: money(t.retail_value), cost_value: showCost ? money(t.cost_value) : undefined }))
+    .sort((a, b) => b.units - a.units);
+  return { branches, types: list };
+}));
+
+// Zakat: what the business holds that zakat is counted on (owner only). Cash, bank and debts owed are entered by the owner.
+r.get('/reports/zakat', requireRole('owner'), wrap(async () => {
+  const stock = (await pool.query(
+    `SELECT COALESCE(SUM(GREATEST(s.qty,0) * p.retail_price),0) AS owner_value, COALESCE(SUM(GREATEST(s.qty,0) * p.cost_price),0) AS cost_value,
+            COALESCE(SUM(GREATEST(s.qty,0) * COALESCE(NULLIF(p.wholesale_price,0), p.retail_price)),0) AS wholesale_value,
+            COALESCE(SUM(GREATEST(s.qty,0)),0)::int AS units, COUNT(*) FILTER (WHERE p.cost_price IS NULL OR p.cost_price = 0)::int AS missing_cost
+     FROM stock s JOIN products p ON p.id = s.product_id AND p.deleted_at IS NULL AND p.track_stock JOIN locations l ON l.id = s.location_id AND l.active
+     WHERE s.qty > 0`)).rows[0];
+  // money customers owe: recent debts (likely to be paid) and debts older than a year (doubtful)
+  const owed = (await pool.query(
+    `SELECT COALESCE(SUM(balance_due) FILTER (WHERE timestamp >= now() - interval '365 days'),0) AS recent,
+            COALESCE(SUM(balance_due) FILTER (WHERE timestamp <  now() - interval '365 days'),0) AS old
+     FROM sales_v2 WHERE status = 'completed' AND balance_due > 0`)).rows[0];
+  const settings = (await pool.query("SELECT value FROM settings WHERE key = 'zakat'")).rows[0];
+  return {
+    stock: { ownerValue: money(stock.owner_value), costValue: money(stock.cost_value), wholesaleValue: money(stock.wholesale_value), units: stock.units, missingCost: stock.missing_cost },
+    receivables: { recent: money(owed.recent), old: money(owed.old) },
+    saved: settings ? settings.value : null,
+  };
+}));
+
+// remember the owner's last zakat figures (gold price, cash, bank, debts, date)
+r.put('/reports/zakat', requireRole('owner'), wrap(async (req) => {
+  const b = req.body || {};
+  const num = (x) => { const v = Number(x); return Number.isFinite(v) && v >= 0 && v < 1e13 ? money(v) : 0; };
+  const value = { goldPrice: num(b.goldPrice), cash: num(b.cash), bank: num(b.bank), other: num(b.other), payables: num(b.payables),
+    basis: ['owner', 'cost', 'wholesale'].includes(b.basis) ? b.basis : 'owner', includeOld: !!b.includeOld,
+    hawlDate: /^\d{4}-\d{2}-\d{2}$/.test(String(b.hawlDate || '')) ? b.hawlDate : null, savedAt: new Date().toISOString() };
+  await pool.query(`INSERT INTO settings (key, value) VALUES ('zakat', $1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`, [value]);
+  return { saved: value };
+}));
+
 r.get('/reports/stock-movements', requireRole('manager'), wrap(async (req) => {
   const { from, to } = range(req);
   const loc = branchOf(req, { required: false });
