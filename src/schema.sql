@@ -598,3 +598,17 @@ ALTER TABLE damaged_items ADD COLUMN IF NOT EXISTS deleted_by INTEGER REFERENCES
 -- Profile picture (each person sets their own; small JPEG data URL) — used in chat and on staff ID cards
 ALTER TABLE users ADD COLUMN IF NOT EXISTS photo TEXT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_at TIMESTAMPTZ;
+
+-- Sent-twice protection: a change sent again with the same clientId (e.g. after a dropped connection while
+-- sending work saved offline) gets the first answer back instead of being done twice.
+CREATE TABLE IF NOT EXISTS request_log (
+  user_id INTEGER NOT NULL,
+  method TEXT NOT NULL,
+  path TEXT NOT NULL,
+  client_id TEXT NOT NULL,
+  status INTEGER NOT NULL,
+  response JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, method, path, client_id)
+);
+CREATE INDEX IF NOT EXISTS request_log_created_idx ON request_log (created_at);

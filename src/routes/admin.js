@@ -58,6 +58,7 @@ r.post('/auth/login', wrap(async (req) => {
 }));
 
 r.use(authMiddleware);
+r.use(require('../idempotency')); // a change sent twice is done once
 
 // Viewers (shop members) may only look items up: selling price and availability. Everything else is refused here.
 const VIEWER_ALLOWED = [['GET', /^\/auth\/me$/], ['POST', /^\/auth\/change-password$/], ['GET', /^\/locations$/],
@@ -280,6 +281,7 @@ async function saveBackup(db, kind, note = '', userId = null) {
 async function tidySecurity() {
   await pool.query("DELETE FROM login_attempts WHERE at < now() - interval '30 days'");
   await pool.query("DELETE FROM sessions WHERE expires_at < now() - interval '7 days'");
+  await pool.query("DELETE FROM request_log WHERE created_at < now() - interval '14 days'");
 }
 async function dailyBackup() {
   await tidySecurity().catch(() => {});

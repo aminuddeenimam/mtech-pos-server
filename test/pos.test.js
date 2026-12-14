@@ -835,6 +835,25 @@ test('stock by type across branches; zakat figures private to the owner', async 
   assert.equal((await ok('cashier', 'GET', '/sync/pull')).settings.zakat, undefined);
 });
 
+test('a change sent twice (same clientId) is done once — safe resend of offline work', async () => {
+  const q = async (pid) => n((await pool.query('SELECT qty FROM stock WHERE product_id = $1 AND location_id = 1', [pid])).rows[0]?.qty || 0);
+  const q0 = await q(ids.b);
+  const body = { clientId: 'dup-adj-1', productId: ids.b, qty: 2, reason: 'correction', note: 'resend test' };
+  await ok('manager', 'POST', '/stock/adjust', body);
+  const again = await ok('manager', 'POST', '/stock/adjust', body);
+  assert.equal(again.duplicate, true);
+  const q1 = await q(ids.b);
+  const moves = (await pool.query("SELECT COUNT(*)::int AS n FROM stock_movements WHERE note = 'resend test'")).rows[0].n;
+  assert.equal(moves, 1, 'stock moved once, not twice');
+  // faulty record and till close have no clientId check of their own: the safety net covers them
+  await ok('manager', 'POST', '/damaged', { clientId: 'dup-dmg-1', productId: ids.b, qty: 1, reason: 'resend' });
+  await ok('manager', 'POST', '/damaged', { clientId: 'dup-dmg-1', productId: ids.b, qty: 1, reason: 'resend' });
+  assert.equal((await ok('manager', 'GET', '/damaged')).items.filter((x) => x.reason === 'resend').length, 1);
+  // someone else sending the same clientId is not mixed up with it
+  const other = await call('cashier', 'POST', '/chat', { clientId: 'dup-adj-1', body: 'hello' });
+  assert.ok(other.status < 300 && !other.duplicate);
+});
+
 test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps products', async () => {
   assert.equal((await call('manager', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'Shop2pass9' })).status, 403);
   assert.equal((await call('owner', 'POST', '/admin/reset', { parts: ['stock'], confirm: 'RESET', password: 'wrong' })).status, 400);
