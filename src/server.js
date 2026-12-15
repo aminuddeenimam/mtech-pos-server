@@ -1,7 +1,10 @@
 const app = require('./app');
 
 const PORT = process.env.PORT || 4000;
-app.listen(PORT, () => console.log(`M-Tech POS server v2 running on port ${PORT}`));
+app.listen(PORT, () => {
+  console.log(`M-Tech POS server v2 running on port ${PORT}`);
+  setTimeout(() => require('./push').checkFcm().catch(() => {}), 3000); // is the Android notification key working?
+});
 
 // Prepare the database in the background so the server still starts
 // (and /api/health still answers) even if the database is unreachable.

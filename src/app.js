@@ -59,7 +59,7 @@ app.use((err, req, res, next) => { // bad or too-large JSON
   return next(err);
 });
 
-app.get('/api/health', (req, res) => res.json({ ok: true, version: 2 }));
+app.get('/api/health', (req, res) => res.json({ ok: true, version: 2, androidPush: require('./push').fcmStatus() }));
 
 app.use('/api', require('./routes/admin')); // login is public; everything after it needs a valid sign-in
 app.use('/api', require('./routes/catalog'));

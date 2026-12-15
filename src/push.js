@@ -106,5 +106,15 @@ async function branchPeople(locationId, exceptUserId) {
   return rows.map((r) => r.id);
 }
 
-module.exports = { keys, pushTo, branchPeople, okEndpoint, fcmReady, _setSender: (fn) => { sender = fn; testSender = !!fn; },
+// Checked once when the server starts: 'ok' (signed in to Google), 'off' (no key on Render) or 'error' (key refused)
+let fcmCheck = 'off';
+async function checkFcm() {
+  if (!fcmReady()) { fcmCheck = process.env.FIREBASE_SERVICE_ACCOUNT ? 'error' : 'off'; if (fcmCheck === 'error') console.warn('Android notifications: FIREBASE_SERVICE_ACCOUNT is set but is not a complete service-account file'); return fcmCheck; }
+  try { await fcmAccess(); fcmCheck = 'ok'; console.log(`Android notifications: connected to Firebase project ${fcmAccount().project_id}`); }
+  catch (e) { fcmCheck = 'error'; console.warn('Android notifications:', e.message); }
+  return fcmCheck;
+}
+const fcmStatus = () => fcmCheck;
+
+module.exports = { keys, pushTo, branchPeople, okEndpoint, fcmReady, checkFcm, fcmStatus, _setSender: (fn) => { sender = fn; testSender = !!fn; },
   _real: () => { sender = realSender; testSender = false; fcmCfg = undefined; fcmToken = null; } };
