@@ -973,3 +973,55 @@ test('two copies of the same change arriving together are saved once', async () 
   assert.ok(good.status < 300 && !good.duplicate);
   void pid;
 });
+
+test('Android app notifications go through Firebase with the server key; a removed app is forgotten', async () => {
+  const push = require('../src/push');
+  push._real();
+  const { generateKeyPairSync } = require('node:crypto');
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const realFetch = global.fetch; const calls = [];
+  // bad token formats are refused
+  assert.equal((await call('cashier', 'POST', '/push/subscribe', { fcmToken: 'x' })).status, 400);
+  assert.equal((await call('cashier', 'POST', '/push/subscribe', { fcmToken: 'abc def<script>' + 'x'.repeat(30) })).status, 400);
+  const TOK = 'dGVzdC1mY20tdG9rZW4:APA91b' + 'Q'.repeat(60);
+  const r = await ok('cashier', 'POST', '/push/subscribe', { fcmToken: TOK });
+  assert.equal(r.android, true); assert.equal(r.ready, false, 'not ready before the key is on the server');
+  // without the key nothing is sent and the test button says why
+  const t0 = await call('cashier', 'POST', '/push/test');
+  if (t0.status === 400) assert.match(t0.error, /Firebase/);
+
+  process.env.FIREBASE_SERVICE_ACCOUNT = JSON.stringify({ project_id: 'mtech-pos-test', client_email: 'svc@mtech-pos-test.iam.gserviceaccount.com', private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }) });
+  push._real();
+  global.fetch = async (url, o) => {
+    const u = String(url);
+    if (u.startsWith('https://oauth2.googleapis.com/token')) { calls.push({ u, body: String(o.body) }); return new Response(JSON.stringify({ access_token: 'ya29.test', expires_in: 3600 }), { status: 200 }); }
+    if (u.startsWith('https://fcm.googleapis.com/v1/')) {
+      const b = JSON.parse(o.body); calls.push({ u, auth: o.headers.authorization, msg: b.message });
+      if (b.message.token.startsWith('gone')) return new Response(JSON.stringify({ error: { status: 'NOT_FOUND', details: [{ errorCode: 'UNREGISTERED' }] } }), { status: 404 });
+      return new Response(JSON.stringify({ name: 'projects/x/messages/1' }), { status: 200 });
+    }
+    return realFetch(url, o);
+  };
+  try {
+    assert.equal((await ok('cashier', 'GET', '/push/status')).android, true);
+    const sent = await ok('cashier', 'POST', '/push/test');
+    assert.ok(sent.sent >= 1);
+    const tokenCall = calls.find((c) => c.u.includes('oauth2'));
+    assert.match(tokenCall.body, /grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer/);
+    const m = calls.find((c) => c.u.includes('/projects/mtech-pos-test/messages:send'));
+    assert.ok(m, 'sent to the right Firebase project');
+    assert.equal(m.auth, 'Bearer ya29.test');
+    assert.equal(m.msg.token, TOK);
+    assert.equal(m.msg.android.priority, 'HIGH');
+    assert.equal(m.msg.android.notification.channel_id, 'mtech_alerts');
+    assert.equal(m.msg.data.url, '#/settings');
+    // a phone where the app was removed is forgotten
+    await ok('cashier', 'POST', '/push/subscribe', { fcmToken: 'gone' + 'Z'.repeat(40) });
+    await ok('cashier', 'POST', '/push/test');
+    assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM push_subs WHERE endpoint LIKE 'fcm:gone%'")).rows[0].n, 0);
+    assert.equal(calls.filter((c) => c.u.includes('oauth2')).length, 1, 'Google sign-in reused, not repeated for every message');
+    // signing out on the Android phone
+    await ok('cashier', 'POST', '/push/unsubscribe', { endpoint: 'fcm:' + TOK });
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM push_subs WHERE endpoint = $1', ['fcm:' + TOK])).rows[0].n, 0);
+  } finally { global.fetch = realFetch; delete process.env.FIREBASE_SERVICE_ACCOUNT; push._real(); }
+});
