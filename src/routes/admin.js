@@ -64,6 +64,7 @@ r.use(require('../idempotency')); // a change sent twice is done once
 const VIEWER_ALLOWED = [['GET', /^\/auth\/me$/], ['POST', /^\/auth\/change-password$/], ['GET', /^\/locations$/],
   ['GET', /^\/sync\/pull$/], ['GET', /^\/products$/], ['GET', /^\/products\/lookup$/],
   ['GET', /^\/auth\/me$/], ['PUT', /^\/auth\/me\/photo$/], ['GET', /^\/users\/\d+\/photo$/],
+  ['GET', /^\/push\/(key|status)$/], ['POST', /^\/push\/(subscribe|unsubscribe|test)$/],
   ['GET', /^\/chat$/], ['GET', /^\/chat\/unread$/], ['POST', /^\/chat$/], ['POST', /^\/chat\/read$/], ['DELETE', /^\/chat\/\d+$/]];
 r.use((req, res, next) => {
   if (req.user.role !== 'viewer') return next();
@@ -238,13 +239,14 @@ r.put('/users/:id', requireRole('manager'), wrap(async (req) => {
 
 // ---------- Settings ----------
 r.get('/settings', wrap(async () => {
-  const { rows } = await pool.query("SELECT key, value FROM settings WHERE key NOT IN ('zakat')"); // owner's zakat figures stay private
+  const { rows } = await pool.query("SELECT key, value FROM settings WHERE key NOT IN ('zakat', 'vapid')"); // owner's zakat figures and the push key stay private
   return { settings: Object.fromEntries(rows.map((x) => [x.key, x.value])) };
 }));
 
 r.put('/settings/:key', requireRole('owner'), wrap(async (req) => {
   const value = req.body && req.body.value;
   if (value === undefined) throw bad('value is required');
+  if (req.params.key === 'vapid') throw bad('That setting cannot be changed here');
   await pool.query(
     `INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
@@ -263,7 +265,8 @@ async function snapshot(db) {
   const out = { app: 'mtech-pos', version: 2, createdAt: new Date().toISOString(), tables: {} };
   for (const t of BACKUP_TABLES) {
     const { rows } = await db.query(`SELECT * FROM ${t}`);
-    out.tables[t] = t === 'users' ? rows.map(({ password_hash, ...u }) => u) : rows; // eslint-disable-line no-unused-vars
+    out.tables[t] = t === 'users' ? rows.map(({ password_hash, ...u }) => u) // eslint-disable-line no-unused-vars
+      : t === 'settings' ? rows.filter((x) => x.key !== 'vapid') : rows; // the push key never goes into a backup file
   }
   out.counts = Object.fromEntries(Object.entries(out.tables).map(([k, v]) => [k, v.length]));
   return out;

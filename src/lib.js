@@ -123,10 +123,18 @@ module.exports = { pool, HttpError, bad, forbidden, notFound, tx, wrap, requireR
 // ---- Notifications to a branch (red dot = action needed, blue dot = message) ----
 async function notify(db, { locationId, kind, level = 'info', title, body = '', link = '', refType = '', refId = null, actorId = null }) {
   if (!locationId) return;
-  await db.query(
-    `INSERT INTO notifications (location_id, kind, level, title, body, link, ref_type, ref_id, actor_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+  const { rows: [n] } = await db.query(
+    `INSERT INTO notifications (location_id, kind, level, title, body, link, ref_type, ref_id, actor_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
     [locationId, kind, level, title, body, link, refType, refId, actorId]
   );
+  // phone notification once the change is really saved (the notice may be part of a bigger save that could still be undone)
+  setTimeout(async () => {
+    try {
+      if (!(await pool.query('SELECT 1 FROM notifications WHERE id = $1', [n.id])).rows.length) return;
+      const push = require('./push');
+      await push.pushTo(await push.branchPeople(locationId, actorId), { title, body, url: link || '#/dashboard', tag: `n${n.id}` });
+    } catch (e) { console.warn('notify push', e.message); }
+  }, process.env.NODE_ENV === 'test' ? 50 : 1500);
 }
 // An action has been dealt with (e.g. transfer received, request answered): clear its red dot
 async function doneNotify(db, refType, refId, kind) {

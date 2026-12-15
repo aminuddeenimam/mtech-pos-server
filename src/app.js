@@ -73,6 +73,7 @@ app.use('/api', require('./routes/till'));
 app.use('/api', require('./routes/reports'));
 app.use('/api', require('./routes/sync'));
 app.use('/api', require('./routes/ai'));
+app.use('/api', require('./routes/push')); // phone notifications
 app.use('/api', require('./routes/stockops')); // manager-only router: keep last
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));

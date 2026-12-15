@@ -887,3 +887,89 @@ test('reset: needs password + RESET; zero stock of one branch; wipe sales keeps 
   assert.equal((await ok('owner', 'GET', '/products')).products.length, 0);
   assert.equal((await ok('owner', 'GET', '/users')).users.length >= 3, true, 'staff kept');
 });
+
+test('phone notifications: turn on, chat and branch alerts reach the right phones, sign-out stops them', async () => {
+  process.env.NODE_ENV = 'test';
+  const sent = [];
+  require('../src/push')._setSender(async (sub, payload) => {
+    if (sub.endpoint.includes('gone')) { const e = new Error('gone'); e.statusCode = 410; throw e; }
+    sent.push({ ep: sub.endpoint.split('/').pop(), p: JSON.parse(payload) });
+  });
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  const FCM = 'https://fcm.googleapis.com/fcm/send/';
+  const sub = (name) => ({ subscription: { endpoint: FCM + name, keys: { p256dh: 'BKey' + name, auth: 'auth' + name } } });
+
+  const k = await ok('owner', 'GET', '/push/key');
+  assert.ok(k.publicKey && k.publicKey.length > 40, 'server made its own key');
+  assert.equal((await ok('owner', 'GET', '/push/key')).publicKey, k.publicKey, 'same key every time');
+  const st = await ok('owner', 'GET', '/settings');
+  assert.equal(st.settings.vapid, undefined, 'the private push key never goes to the app');
+  assert.equal((await call('owner', 'PUT', '/settings/vapid', { value: {} })).status, 400, 'nobody can overwrite it');
+
+  // only real push services
+  const evil = await call('owner', 'POST', '/push/subscribe', { subscription: { endpoint: 'https://evil.example.com/x', keys: { p256dh: 'a', auth: 'b' } } });
+  assert.equal(evil.status, 400);
+  assert.equal((await call('owner', 'POST', '/push/subscribe', { subscription: { endpoint: 'http://fcm.googleapis.com/x', keys: { p256dh: 'a', auth: 'b' } } })).status, 400);
+
+  await ok('owner', 'POST', '/push/subscribe', sub('owner1'));
+  await ok('manager', 'POST', '/push/subscribe', sub('mgr1'));
+  await ok('cashier', 'POST', '/push/subscribe', sub('cash1'));
+  await ok('viewer', 'POST', '/push/subscribe', sub('view1'));
+
+  // chat: everyone except the writer
+  sent.length = 0;
+  await ok('manager', 'POST', '/chat', { body: 'Customer is coming for 2 iPhone 11 screens' });
+  await wait(300);
+  const chatTo = sent.filter((x) => x.p.tag === 'chat').map((x) => x.ep).sort();
+  assert.deepEqual(chatTo, ['cash1', 'owner1', 'view1']);
+  assert.match(sent[0].p.title, /💬/); assert.match(sent[0].p.body, /iPhone 11/); assert.equal(sent[0].p.url, '#/chat');
+
+  // branch alert: that branch's staff + owners, not the person who did it, not other branches
+  const me = await ok('manager', 'GET', '/auth/me').catch(() => null);
+  sent.length = 0;
+  const { notify } = require('../src/lib');
+  const mgrId = (await pool.query("SELECT u.id, u.location_id FROM push_subs s JOIN users u ON u.id = s.user_id WHERE endpoint LIKE '%mgr1'")).rows[0];
+  await notify(pool, { locationId: mgrId.location_id, kind: 'transfer_in', level: 'action', title: 'Dansuleka sent you 3 items', link: '#/transfers?id=9', actorId: mgrId.id });
+  await wait(400);
+  const to = sent.map((x) => x.ep).sort();
+  assert.ok(to.includes('owner1'), 'owner told');
+  assert.ok(!to.includes('mgr1'), 'not the person who did it');
+  assert.equal(sent.find((x) => x.ep === 'owner1').p.url, '#/transfers?id=9');
+  void me;
+
+  // an alert that is part of a save that gets undone is never sent
+  sent.length = 0;
+  const client = await pool.connect();
+  try { await client.query('BEGIN'); await notify(client, { locationId: mgrId.location_id, kind: 'x', title: 'undone', actorId: null }); await client.query('ROLLBACK'); } finally { client.release(); }
+  await wait(300);
+  assert.equal(sent.length, 0, 'nothing sent for a cancelled save');
+
+  // a phone that removed the app is forgotten
+  await ok('manager', 'POST', '/push/subscribe', sub('gone1'));
+  await ok('manager', 'POST', '/push/test');
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM push_subs WHERE endpoint LIKE '%gone1'")).rows[0].n, 0);
+
+  // signing out on a phone: the next chat no longer reaches it; the same phone can be taken by another person
+  await ok('owner', 'POST', '/push/unsubscribe', { endpoint: FCM + 'owner1' });
+  await ok('cashier', 'POST', '/push/subscribe', sub('view1')); // viewer's phone now used by the cashier
+  sent.length = 0;
+  await ok('manager', 'POST', '/chat', { body: 'second' });
+  await wait(300);
+  assert.deepEqual(sent.map((x) => x.ep).sort(), ['cash1', 'view1']);
+  assert.equal((await pool.query("SELECT u.username FROM push_subs s JOIN users u ON u.id = s.user_id WHERE endpoint LIKE '%view1'")).rows[0].username.length > 0, true);
+});
+
+test('two copies of the same change arriving together are saved once', async () => {
+  const pid = (await pool.query('SELECT id FROM products LIMIT 1')).rows[0];
+  const body = { clientId: 'race-chat-1', body: 'race test' };
+  const rs = await Promise.all([1, 2, 3, 4].map(() => call('manager', 'POST', '/chat', body)));
+  assert.ok(rs.every((r) => r.status < 300 || r.code === 'in_progress'), JSON.stringify(rs.map((r) => r.status)));
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM chat_messages WHERE body = 'race test'")).rows[0].n, 1);
+  // a failed change can be tried again with the same clientId
+  const bad1 = await call('manager', 'POST', '/chat', { clientId: 'race-empty', body: '' });
+  assert.equal(bad1.status, 400);
+  assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM request_log WHERE client_id = 'race-empty'")).rows[0].n, 0, 'failure is not remembered');
+  const good = await call('manager', 'POST', '/chat', { clientId: 'race-empty', body: 'now ok' });
+  assert.ok(good.status < 300 && !good.duplicate);
+  void pid;
+});

@@ -56,6 +56,10 @@ r.post('/chat', wrap(async (req) => {
     `INSERT INTO chat_messages (client_id, user_id, location_id, body) VALUES ($1,$2,$3,$4)
      ON CONFLICT (client_id) DO NOTHING RETURNING id`, [clientId, req.user.userId, req.user.locationId || null, body]);
   const id = ins.rows[0] ? ins.rows[0].id : (await pool.query('SELECT id FROM chat_messages WHERE client_id = $1', [clientId])).rows[0].id;
+  if (ins.rows[0]) { // a new message (not a resend): tell everyone else's phone
+    const others = (await pool.query('SELECT id FROM users WHERE active AND id <> $1', [req.user.userId])).rows.map((x) => x.id);
+    require('../push').pushTo(others, { title: `💬 ${req.user.name || 'Chat'}`, body: body.length > 140 ? body.slice(0, 137) + '…' : body, url: '#/chat', tag: 'chat' });
+  }
   // your own message counts as read
   await pool.query(`INSERT INTO chat_reads (user_id, last_read_id) VALUES ($1,$2)
     ON CONFLICT (user_id) DO UPDATE SET last_read_id = GREATEST(chat_reads.last_read_id, EXCLUDED.last_read_id), updated_at = now()`, [req.user.userId, id]);

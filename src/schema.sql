@@ -612,3 +612,15 @@ CREATE TABLE IF NOT EXISTS request_log (
   PRIMARY KEY (user_id, method, path, client_id)
 );
 CREATE INDEX IF NOT EXISTS request_log_created_idx ON request_log (created_at);
+
+-- ===== Phone notifications (web push): one row per phone/browser that said yes =====
+CREATE TABLE IF NOT EXISTS push_subs (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_ok TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS push_subs_user ON push_subs(user_id);
