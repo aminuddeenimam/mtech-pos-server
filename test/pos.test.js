@@ -219,6 +219,43 @@ test('transfer: send to another branch, receive there', async () => {
   assert.equal(mainQty, 40 - 3 - 7);
 });
 
+test('item history: purchases, transfers and sales of one item; costs only for managers', async () => {
+  // screen A: bought on a PO (4 + 6 at 12,000), sold on s1 (2) and others
+  const a = await ok('manager', 'GET', `/products/${ids.a}/activity`);
+  assert.equal(a.scope, 'branch');
+  assert.equal(a.product.name, 'iPhone 11 Screen');
+  const po = a.purchases.filter((x) => x.po_no);
+  assert.deepEqual(po.map((x) => x.qty).sort(), [4, 6]);
+  assert.equal(po[0].supplier, 'Lagos Parts Ltd');
+  assert.equal(po[0].unit_cost, 12000);
+  assert.ok(a.totals.bought >= 10 && a.totals.bought_cost >= 120000);
+  const s1 = a.sales.find((x) => x.qty === 2 && x.unit_price === 15000);
+  assert.ok(s1 && s1.receipt_no && s1.cashier, 'sale shows receipt and cashier');
+  assert.ok(a.totals.sold >= 2);
+  // cable B: sent 7 to the other branch
+  const b = await ok('manager', 'GET', `/products/${ids.b}/activity`);
+  const t = b.transfers.find((x) => x.qty === 7);
+  assert.equal(t.direction, 'out'); assert.equal(t.status, 'received');
+  assert.equal(b.totals.sent, 7);
+  // the other branch sees it as arriving
+  const bm = await ok('owner', 'GET', `/products/${ids.b}/activity?locationId=${ids.mjc}`);
+  assert.equal(bm.transfers.find((x) => x.qty === 7).direction, 'in');
+  assert.equal(bm.totals.received, 7);
+  // owner, all branches
+  const all = await ok('owner', 'GET', `/products/${ids.b}/activity`);
+  assert.equal(all.scope, 'all'); assert.ok(all.stock.length >= 2);
+  // a cashier sees the history but no costs
+  const c = await ok('cashier', 'GET', `/products/${ids.a}/activity`);
+  assert.equal(c.totals.bought_cost, undefined); assert.equal(c.product.cost_price, undefined);
+  assert.ok(c.purchases.every((x) => x.unit_cost === undefined));
+  assert.ok(c.sales.every((x) => x.cost_price === undefined));
+  // date filter: nothing in the future
+  const fut = await ok('manager', 'GET', `/products/${ids.a}/activity?from=2099-01-01`);
+  assert.equal(fut.sales.length + fut.purchases.length + fut.transfers.length, 0);
+  assert.equal((await call('manager', 'GET', '/products/abc/activity')).status, 400);
+  assert.equal((await call('manager', 'GET', '/products/999999/activity')).status, 404);
+});
+
 test('stock take: count, gaps, apply corrects stock; sales during count are kept', async () => {
   const st = await ok('manager', 'POST', '/stock-takes', { title: 'November count' });
   const id = st.stockTake.id;

@@ -147,6 +147,74 @@ r.get('/products/:id/history', wrap(async (req) => {
   return { movements: rows, totals: sales.rows[0] };
 }));
 
+// Item history: purchases, transfers and sales of one item (one branch, or all branches for the owner)
+// query: from, to (ISO dates, optional), locationId (owner only; none = all branches)
+r.get('/products/:id/activity', wrap(async (req) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) throw bad('Unknown item');
+  const loc = branchOf(req, { required: false });
+  const seeCost = atLeast(req, 'manager');
+  const from = req.query.from ? new Date(req.query.from) : null;
+  const to = req.query.to ? new Date(req.query.to) : null;
+  if ((from && isNaN(from)) || (to && isNaN(to))) throw bad('Wrong date');
+  const prod = (await pool.query('SELECT id, name, brand, category, retail_price, cost_price, track_stock FROM products WHERE id = $1', [id])).rows[0];
+  if (!prod) throw notFound('Item not found');
+  const A = [id, loc, from, to];
+  const span = (col) => `($3::timestamptz IS NULL OR ${col} >= $3) AND ($4::timestamptz IS NULL OR ${col} < $4)`;
+
+  const [purchases, transfers, sales, stock] = await Promise.all([
+    // received on a purchase order, or restocked by hand
+    pool.query(`SELECT m.id, m.timestamp, m.reason, m.qty_change AS qty, m.unit_cost, m.note, l.name AS branch, u.name AS by_name,
+        po.id AS po_id, po.po_no, sp.name AS supplier
+      FROM stock_movements m JOIN locations l ON l.id = m.location_id LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN purchase_orders po ON m.ref_type = 'po' AND po.id = m.ref_id LEFT JOIN suppliers sp ON sp.id = po.supplier_id
+      WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND m.reason IN ('receive','restock') AND m.qty_change > 0 AND ${span('m.timestamp')}
+      ORDER BY m.timestamp DESC, m.id DESC LIMIT 300`, A),
+    // sent or received between branches
+    pool.query(`SELECT t.id, t.transfer_no, t.status, t.created_at, t.received_at, tl.qty, fl.name AS from_branch, tl2.name AS to_branch,
+        t.from_location_id, t.to_location_id, su.name AS sent_by, ru.name AS received_by
+      FROM transfer_lines tl JOIN transfers t ON t.id = tl.transfer_id
+      JOIN locations fl ON fl.id = t.from_location_id JOIN locations tl2 ON tl2.id = t.to_location_id
+      LEFT JOIN users su ON su.id = t.user_id LEFT JOIN users ru ON ru.id = t.received_by
+      WHERE tl.product_id = $1 AND ($2::int IS NULL OR t.from_location_id = $2 OR t.to_location_id = $2) AND ${span('t.created_at')}
+      ORDER BY t.created_at DESC, t.id DESC LIMIT 300`, A),
+    // every receipt this item was on
+    pool.query(`SELECT s.id AS sale_id, s.receipt_no, s.timestamp, s.status, s.balance_due, s.total, l.name AS branch, u.name AS cashier,
+        COALESCE(NULLIF(s.customer_name, ''), c.name, '') AS customer, sl.qty, sl.returned_qty, sl.unit_price, sl.discount, sl.line_total${seeCost ? ', sl.cost_price' : ''}
+      FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id JOIN locations l ON l.id = s.location_id
+      LEFT JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
+      WHERE sl.product_id = $1 AND ($2::int IS NULL OR s.location_id = $2) AND ${span('s.timestamp')}
+      ORDER BY s.timestamp DESC, s.id DESC LIMIT 300`, A),
+    pool.query(`SELECT l.id, l.name, COALESCE(st.qty, 0)::int AS qty FROM locations l LEFT JOIN stock st ON st.location_id = l.id AND st.product_id = $1
+      WHERE ($2::int IS NULL OR l.id = $2) ORDER BY l.id`, [id, loc]),
+  ]);
+
+  // totals over the whole period (not only the rows shown)
+  const tot = (await pool.query(`SELECT
+      COALESCE((SELECT SUM(qty_change) FROM stock_movements m WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND reason IN ('receive','restock') AND qty_change > 0 AND ${span('m.timestamp')}), 0)::int AS bought,
+      COALESCE((SELECT SUM(qty_change * COALESCE(unit_cost, 0)) FROM stock_movements m WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND reason IN ('receive','restock') AND qty_change > 0 AND ${span('m.timestamp')}), 0) AS bought_cost,
+      COALESCE((SELECT SUM(sl.qty) FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id WHERE sl.product_id = $1 AND ($2::int IS NULL OR s.location_id = $2) AND s.status <> 'voided' AND ${span('s.timestamp')}), 0)::int AS sold,
+      COALESCE((SELECT SUM(sl.returned_qty) FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id WHERE sl.product_id = $1 AND ($2::int IS NULL OR s.location_id = $2) AND s.status <> 'voided' AND ${span('s.timestamp')}), 0)::int AS returned,
+      COALESCE((SELECT SUM(sl.line_total * (sl.qty - sl.returned_qty) / NULLIF(sl.qty, 0)) FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id WHERE sl.product_id = $1 AND ($2::int IS NULL OR s.location_id = $2) AND s.status <> 'voided' AND ${span('s.timestamp')}), 0) AS revenue,
+      COALESCE((SELECT SUM(-qty_change) FROM stock_movements m WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND reason = 'transfer_out' AND ${span('m.timestamp')}), 0)::int AS sent,
+      COALESCE((SELECT SUM(qty_change) FROM stock_movements m WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND reason = 'transfer_in' AND ${span('m.timestamp')}), 0)::int AS received,
+      COALESCE((SELECT SUM(-qty_change) FROM stock_movements m WHERE m.product_id = $1 AND ($2::int IS NULL OR m.location_id = $2) AND reason = 'damage' AND ${span('m.timestamp')}), 0)::int AS damaged`, A)).rows[0];
+
+  const n = (x) => Number(x || 0);
+  return {
+    product: { id: prod.id, name: prod.name, brand: prod.brand, category: prod.category, retail_price: n(prod.retail_price), ...(seeCost ? { cost_price: n(prod.cost_price) } : {}) },
+    scope: loc ? 'branch' : 'all',
+    stock: stock.rows,
+    totals: { bought: tot.bought, sold: tot.sold - tot.returned, returned: tot.returned, revenue: Math.round(n(tot.revenue)), sent: tot.sent, received: tot.received, damaged: tot.damaged,
+      ...(seeCost ? { bought_cost: Math.round(n(tot.bought_cost)) } : {}) },
+    purchases: purchases.rows.map((x) => ({ ...x, unit_cost: seeCost ? n(x.unit_cost) : undefined })),
+    // from this branch's point of view: out = sent away, in = arrived
+    transfers: transfers.rows.map((x) => ({ ...x, direction: !loc ? 'between' : x.from_location_id === loc ? 'out' : 'in' })),
+    sales: sales.rows.map((x) => ({ ...x, unit_price: n(x.unit_price), line_total: n(x.line_total), discount: n(x.discount), balance_due: n(x.balance_due), total: n(x.total),
+      ...(seeCost ? { cost_price: n(x.cost_price) } : {}) })),
+  };
+}));
+
 // ---------- Stock adjustments: restock, damage, correction, count ----------
 // body: { productId | productClientId, mode: 'add' | 'set', qty, reason, unitCost, note, clientId }
 r.post('/stock/adjust', wrap(async (req) => {
