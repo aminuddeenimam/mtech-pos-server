@@ -365,6 +365,10 @@ r.post('/admin/reset', requireRole('owner'), wrap(async (req) => {
       await db.query('UPDATE products SET supplier_id = NULL');
       done.suppliers = await del('DELETE FROM suppliers');
     }
+    if (parts.includes('stock') || parts.includes('products')) { // items issued to the boss are stock records
+      await db.query("DELETE FROM notifications WHERE ref_type = 'boss_collection' AND ($1::int IS NULL OR location_id = $1)", [loc]);
+      done.bossCollections = (await db.query('DELETE FROM boss_collections WHERE ($1::int IS NULL OR location_id = $1)', [loc])).rowCount;
+    }
     if (parts.includes('products')) {
       await del('DELETE FROM damaged_items');
       await del('DELETE FROM stock_movements'); await del('DELETE FROM stock');

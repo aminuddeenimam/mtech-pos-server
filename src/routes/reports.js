@@ -1,6 +1,6 @@
 // Reports: dashboard, sales & profit, best/worst sellers, staff, debtors, stock value
 const express = require('express');
-const { pool, wrap, requireRole, atLeast, branchOf, money } = require('../lib');
+const { pool, wrap, requireRole, atLeast, branchOf, money, bad } = require('../lib');
 
 // Share of an invoice that has been paid (0..1), after refunds; layaway and unpaid credit count as not yet paid.
 const PAID_F = `(CASE WHEN s.status = 'completed' THEN GREATEST(0, LEAST(1, COALESCE((s.total - s.refunded_total - s.balance_due) / NULLIF(s.total - s.refunded_total, 0), 1))) ELSE 0 END)`;
@@ -519,6 +519,125 @@ r.get('/reports/stock-movements', requireRole('manager'), wrap(async (req) => {
   return { from, to, movements: rows };
 }));
 
+// ---------- Inventory & sales summary (the branch's monthly / daily report) ----------
+// Report lines follow the shop's own summary sheets
+const REPORT_LINES = ['Android Screens', 'iPhone Screens', 'Samsung Screens', 'Touchpads', 'Glass OCA', 'Back Covers', 'Batteries',
+  'Charging Points', 'Flex Cables', 'Glass Camera Lens', 'Front Camera', 'Case', 'Leather', 'Home Key', 'Speaker', 'Other Items'];
+const SCREEN_LINES = ['Android Screens', 'iPhone Screens', 'Samsung Screens'];
+function reportLine(p) {
+  const c = String(p.category || '').toLowerCase(); const n = String(p.name || '').toLowerCase(); const b = String(p.brand || '').toLowerCase();
+  const t = `${c} ${n}`;
+  if (/screen|lcd|display|combo|oled|incell/.test(c) || (!c && /screen|lcd|display/.test(n))) {
+    if (/iphone|apple/.test(c) || /apple|iphone/.test(b) || /^iphone|\biphone\b/.test(n)) return 'iPhone Screens';
+    if (/samsung/.test(c) || /samsung/.test(b)) return 'Samsung Screens';
+    return 'Android Screens';
+  }
+  if (/touch|sensor|digitizer/.test(t)) return 'Touchpads';
+  if (/\boca\b/.test(t)) return 'Glass OCA';
+  if (/back ?cover|housing|back ?glass|back ?door/.test(t)) return 'Back Covers';
+  if (/batter/.test(t)) return 'Batteries';
+  if (/charg/.test(t)) return 'Charging Points';
+  if (/flex/.test(t)) return 'Flex Cables';
+  if (/camera ?lens|glass camera|lens/.test(t)) return 'Glass Camera Lens';
+  if (/camera/.test(t)) return 'Front Camera';
+  if (/leather/.test(t)) return 'Leather';
+  if (/\bcase\b|cover case|pouch/.test(t)) return 'Case';
+  if (/home ?(key|button)/.test(t)) return 'Home Key';
+  if (/speaker|buzzer|ringer|earpiece/.test(t)) return 'Speaker';
+  return 'Other Items';
+}
+// which stock changes belong where in the report
+const BUCKET = { receive: 'received', restock: 'received', opening: 'received', transfer_in: 'fromBranches',
+  sale: 'sold', void: 'sold', return: 'sold', edit: 'sold', replace: 'sold',
+  owner_take: 'boss', transfer_out: 'toBranches', damage: 'damaged' }; // anything else (count, correction, repaired) = stock-take & corrections
+
+async function stockSummary({ loc, from, to, seeCost }) {
+  const L = [loc, from, to];
+  const [prods, sold, acc] = await Promise.all([
+    pool.query(`
+      WITH cur AS (SELECT product_id, SUM(qty)::int AS qty FROM stock WHERE ($1::int IS NULL OR location_id = $1) GROUP BY 1),
+      after_from AS (SELECT product_id, SUM(qty_change)::int AS q FROM stock_movements WHERE ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 GROUP BY 1),
+      after_to AS (SELECT product_id, SUM(qty_change)::int AS q FROM stock_movements WHERE ($1::int IS NULL OR location_id = $1) AND timestamp >= $3 GROUP BY 1),
+      inside AS (SELECT product_id, json_object_agg(reason, q) AS by_reason FROM
+        (SELECT product_id, reason, SUM(qty_change)::int AS q FROM stock_movements WHERE ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3 GROUP BY 1, 2) x GROUP BY 1)
+      SELECT p.id, p.name, p.brand, p.category, p.retail_price, p.cost_price,
+        COALESCE(cur.qty, 0) - COALESCE(af.q, 0) AS opening, COALESCE(cur.qty, 0) - COALESCE(at.q, 0) AS closing, i.by_reason
+      FROM products p LEFT JOIN cur ON cur.product_id = p.id LEFT JOIN after_from af ON af.product_id = p.id
+      LEFT JOIN after_to at ON at.product_id = p.id LEFT JOIN inside i ON i.product_id = p.id
+      WHERE p.track_stock AND (cur.qty IS NOT NULL OR i.by_reason IS NOT NULL)`, L),
+    // money from receipts in the period (returns taken off)
+    pool.query(`SELECT sl.product_id, SUM(sl.qty - sl.returned_qty)::int AS qty,
+        SUM(sl.line_total * (sl.qty - sl.returned_qty) / NULLIF(sl.qty, 0)) AS money,
+        SUM(COALESCE(sl.cost_price, 0) * (sl.qty - sl.returned_qty)) AS cost
+      FROM sale_lines_v2 sl JOIN sales_v2 s ON s.id = sl.sale_id
+      WHERE s.status <> 'voided' AND ($1::int IS NULL OR s.location_id = $1) AND s.timestamp >= $2 AND s.timestamp < $3 GROUP BY 1`, L),
+    pool.query(`SELECT
+        (SELECT COALESCE(SUM(amount), 0) FROM customer_ledger WHERE ($1::int IS NULL OR location_id = $1) AND timestamp < $2) AS owed_start,
+        (SELECT COALESCE(SUM(amount), 0) FROM customer_ledger WHERE ($1::int IS NULL OR location_id = $1) AND timestamp < $3) AS owed_end,
+        (SELECT COALESCE(SUM(total - refunded_total), 0) FROM sales_v2 WHERE status <> 'voided' AND ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3) AS sales,
+        (SELECT COUNT(*)::int FROM sales_v2 WHERE status <> 'voided' AND ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3) AS receipts,
+        (SELECT json_object_agg(method, a) FROM (SELECT method, SUM(amount) AS a FROM payments WHERE ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3 GROUP BY 1) x) AS by_method,
+        (SELECT COALESCE(SUM(amount) FILTER (WHERE kind = 'debt'), 0) FROM payments WHERE ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3) AS debt_paid,
+        (SELECT json_object_agg(kind, a) FROM (SELECT kind, SUM(amount) AS a FROM expenses WHERE deleted_at IS NULL AND ($1::int IS NULL OR location_id = $1) AND timestamp >= $2 AND timestamp < $3 GROUP BY 1) y) AS out_by_kind`, L),
+  ]);
+  const n = (x) => Number(x || 0);
+  const soldBy = new Map(sold.rows.map((x) => [x.product_id, x]));
+  const blank = () => ({ qty: 0, value: 0, cost: 0 });
+  const KEYS = ['opening', 'received', 'fromBranches', 'sold', 'boss', 'toBranches', 'damaged', 'adjust', 'closing'];
+  const lines = new Map(REPORT_LINES.map((l) => [l, { line: l, ...Object.fromEntries(KEYS.map((k) => [k, blank()])), sales: { qty: 0, money: 0, cost: 0, list: 0 } }]));
+  for (const p of prods.rows) {
+    const L2 = lines.get(reportLine(p));
+    const price = n(p.retail_price); const cost = n(p.cost_price);
+    const add = (k, q) => { if (!q) return; L2[k].qty += q; L2[k].value += q * price; L2[k].cost += q * cost; };
+    add('opening', p.opening); add('closing', p.closing);
+    for (const [reason, q] of Object.entries(p.by_reason || {})) {
+      const bkt = BUCKET[reason] || 'adjust';
+      // out-going buckets are shown as positive numbers
+      add(bkt, ['sold', 'boss', 'toBranches', 'damaged'].includes(bkt) ? -q : q);
+    }
+    const sl = soldBy.get(p.id);
+    if (sl) { L2.sales.qty += sl.qty; L2.sales.money += n(sl.money); L2.sales.cost += n(sl.cost); L2.sales.list += sl.qty * price; }
+  }
+  const out = [...lines.values()].map((l) => {
+    const r2 = { line: l.line };
+    for (const k of [...KEYS, 'sales']) {
+      r2[k] = k === 'sales' ? { qty: l.sales.qty, money: money(l.sales.money), list: money(l.sales.list), ...(seeCost ? { cost: money(l.sales.cost) } : {}) }
+        : { qty: l[k].qty, value: money(l[k].value), ...(seeCost ? { cost: money(l[k].cost) } : {}) };
+    }
+    return r2;
+  });
+  const sum = (k, f = 'value') => money(out.reduce((a, l) => a + (l[k][f] || 0), 0));
+  const tot = {};
+  for (const k of [...KEYS]) tot[k] = { qty: out.reduce((a, l) => a + l[k].qty, 0), value: sum(k), ...(seeCost ? { cost: sum(k, 'cost') } : {}) };
+  tot.sales = { qty: out.reduce((a, l) => a + l.sales.qty, 0), money: sum('sales', 'money'), ...(seeCost ? { cost: sum('sales', 'cost') } : {}) };
+  const a = acc.rows[0];
+  const owedStart = money(a.owed_start); const owedEnd = money(a.owed_end); const sales = money(a.sales);
+  const due = owedStart + sales;
+  const pay = a.by_method || {}; const outK = a.out_by_kind || {};
+  return {
+    lines: out, totals: tot,
+    // sold at the owner's price vs what customers actually paid
+    markup: money(tot.sales.money - out.reduce((x, l) => x + l.sales.list, 0)),
+    ...(seeCost ? { grossProfit: money(tot.sales.money - tot.sales.cost) } : {}),
+    accounts: { owedStart, sales, receipts: a.receipts, owedEnd, collected: money(due - owedEnd), collectionRate: due > 0 ? Math.round(((due - owedEnd) / due) * 1000) / 10 : 100,
+      debtPaid: money(a.debt_paid), received: money(Object.values(pay).reduce((x, v) => x + n(v), 0)),
+      byMethod: { cash: money(pay.cash), transfer: money(pay.transfer), pos: money(pay.pos), other: money(pay.other) } },
+    disbursement: { paidToBoss: money(outK.remittance), bossRequests: money(outK.boss), expenses: money(outK.expense) },
+  };
+}
+
+// GET /reports/stock-summary?from&to (ISO; to is exclusive)  — managers and owner
+r.get('/reports/stock-summary', requireRole('manager'), wrap(async (req) => {
+  const loc = branchOf(req, { required: false });
+  const from = new Date(req.query.from); const to = new Date(req.query.to);
+  if (isNaN(from) || isNaN(to) || to <= from) throw bad('Choose a period');
+  const branch = loc ? (await pool.query('SELECT name FROM locations WHERE id = $1', [loc])).rows[0] : null;
+  const data = await stockSummary({ loc, from, to, seeCost: req.user.role === 'owner' || atLeast(req, 'manager') });
+  return { branch: branch ? branch.name : 'All branches', from: from.toISOString(), to: to.toISOString(), generatedAt: new Date().toISOString(), ...data };
+}));
+
 module.exports = r;
 module.exports.PAID_F = PAID_F;
 module.exports.summary = summary;
+module.exports.reportLine = reportLine;
+module.exports.stockSummary = stockSummary;

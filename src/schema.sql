@@ -393,7 +393,7 @@ ALTER TABLE stock ADD COLUMN IF NOT EXISTS sell_price NUMERIC(14,2);
 -- new stock movement / ledger reasons
 ALTER TABLE stock_movements DROP CONSTRAINT IF EXISTS stock_movements_reason_check;
 ALTER TABLE stock_movements ADD CONSTRAINT stock_movements_reason_check CHECK (reason IN
-  ('opening','sale','void','return','receive','transfer_out','transfer_in','count','damage','correction','restock','edit','replace','repaired'));
+  ('opening','sale','void','return','receive','transfer_out','transfer_in','count','damage','correction','restock','edit','replace','repaired','owner_take'));
 ALTER TABLE customer_ledger DROP CONSTRAINT IF EXISTS customer_ledger_type_check;
 ALTER TABLE customer_ledger ADD CONSTRAINT customer_ledger_type_check CHECK (type IN ('credit_sale','payment','return','void','adjustment','edit'));
 
@@ -624,3 +624,32 @@ CREATE TABLE IF NOT EXISTS push_subs (
   last_ok TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS push_subs_user ON push_subs(user_id);
+
+-- ===== Items issued to the boss (owner's drawings of stock): not a sale, not a loss =====
+-- Staff record it at the branch (stock goes down at once); the owner confirms or rejects (rejected = stock put back).
+CREATE TABLE IF NOT EXISTS boss_collections (
+  id SERIAL PRIMARY KEY,
+  client_id TEXT UNIQUE,
+  doc_no TEXT NOT NULL,
+  location_id INTEGER NOT NULL REFERENCES locations(id),
+  user_id INTEGER REFERENCES users(id),
+  purpose TEXT NOT NULL DEFAULT 'personal' CHECK (purpose IN ('personal','gift','resell','pay_later','other')),
+  note TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','confirmed','rejected')),
+  total_value NUMERIC(14,2) NOT NULL DEFAULT 0,   -- at the owner's price (what the branch is answerable for)
+  total_cost NUMERIC(14,2) NOT NULL DEFAULT 0,    -- at cost (the accountant's drawings figure)
+  decided_by INTEGER REFERENCES users(id),
+  decided_at TIMESTAMPTZ,
+  decide_note TEXT DEFAULT '',
+  timestamp TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS boss_collections_loc ON boss_collections(location_id, timestamp);
+CREATE TABLE IF NOT EXISTS boss_collection_lines (
+  id SERIAL PRIMARY KEY,
+  collection_id INTEGER NOT NULL REFERENCES boss_collections(id) ON DELETE CASCADE,
+  product_id INTEGER NOT NULL REFERENCES products(id),
+  qty INTEGER NOT NULL CHECK (qty > 0),
+  unit_price NUMERIC(14,2) NOT NULL DEFAULT 0,
+  unit_cost NUMERIC(14,2) NOT NULL DEFAULT 0
+);

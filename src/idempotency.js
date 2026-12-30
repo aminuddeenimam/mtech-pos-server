@@ -28,7 +28,12 @@ module.exports = function idempotency(req, res, next) {
       res.on('close', forget); // failed, crashed or the phone hung up before an answer: allow a retry
       const json = res.json.bind(res);
       res.json = (body) => {
-        if (res.statusCode >= 300) { forget(); return json(body); }
+        if (res.statusCode >= 300) { // failed: un-reserve BEFORE answering, so a quick retry is allowed
+          settled = true;
+          pool.query('DELETE FROM request_log WHERE user_id = $1 AND method = $2 AND path = $3 AND client_id = $4 AND status = 0', key)
+            .catch(() => {}).finally(() => json(body));
+          return res;
+        }
         settled = true;
         const saved = body && typeof body === 'object' && JSON.stringify(body).length < 200000 ? body : { ok: true };
         // keep the answer before sending it, so a quick resend always finds it

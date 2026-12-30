@@ -256,6 +256,53 @@ test('item history: purchases, transfers and sales of one item; costs only for m
   assert.equal((await call('manager', 'GET', '/products/999999/activity')).status, 404);
 });
 
+test('boss collections: recorded by staff, stock goes down, owner confirms or rejects; report adds up', async () => {
+  const stockOf = async (pid) => (await pool.query('SELECT qty FROM stock WHERE product_id = $1 AND location_id = (SELECT location_id FROM users WHERE username = $2)', [pid, 'sani'])).rows[0];
+  const cashierLoc = (await pool.query("SELECT location_id FROM users WHERE username = 'sani'")).rows[0];
+  void cashierLoc;
+  const before = (await stockOf(ids.a)).qty;
+  const c1 = await ok('cashier', 'POST', '/boss-collections', { clientId: 'boss-test-1', lines: [{ productId: ids.a, qty: 1 }], purpose: 'personal', note: 'for home' });
+  assert.equal(c1.collection.status, 'pending');
+  assert.equal(c1.collection.total_cost, undefined, 'cashier does not see cost');
+  assert.equal((await stockOf(ids.a)).qty, before - 1, 'stock goes down at once');
+  const again = await ok('cashier', 'POST', '/boss-collections', { clientId: 'boss-test-1', lines: [{ productId: ids.a, qty: 1 }] });
+  assert.ok(again.duplicate); assert.equal((await stockOf(ids.a)).qty, before - 1, 'sent twice = done once');
+  assert.equal((await call('cashier', 'POST', '/boss-collections', { lines: [{ productId: ids.a, qty: 999999 }] })).status, 400);
+  assert.equal((await call('cashier', 'POST', '/boss-collections', { lines: [] })).status, 400);
+  assert.equal((await call('manager', 'POST', `/boss-collections/${c1.collection.id}/confirm`, {})).status, 403, 'only the owner confirms');
+  const conf = await ok('owner', 'POST', `/boss-collections/${c1.collection.id}/confirm`, {});
+  assert.equal(conf.collection.status, 'confirmed'); assert.ok(conf.collection.total_cost >= 0);
+  assert.equal((await call('owner', 'POST', `/boss-collections/${c1.collection.id}/reject`, {})).status, 400, 'already decided');
+  const c2 = await ok('cashier', 'POST', '/boss-collections', { clientId: 'boss-test-2', lines: [{ productId: ids.a, qty: 1 }], purpose: 'gift' });
+  assert.equal((await stockOf(ids.a)).qty, before - 2);
+  await ok('owner', 'POST', `/boss-collections/${c2.collection.id}/reject`, { note: 'not me' });
+  assert.equal((await stockOf(ids.a)).qty, before - 1, 'rejected: stock put back');
+  const list = await ok('manager', 'GET', '/boss-collections');
+  assert.ok(list.collections.length >= 2); assert.equal(list.totals.units, 1, 'rejected ones do not count');
+
+  // the report: today only, the item shows exactly 1 issued to boss, and every line adds up
+  const from = new Date(Date.now() - 3600e3).toISOString(); const to = new Date(Date.now() + 3600e3).toISOString();
+  const rep = await ok('manager', 'GET', `/reports/stock-summary?from=${from}&to=${to}`);
+  const all = await ok('manager', 'GET', '/reports/stock-summary?from=2000-01-01&to=2100-01-01');
+  for (const R of [rep, all]) {
+    for (const l of [...R.lines, { line: 'TOTAL', ...R.totals }]) {
+      const q = l.opening.qty + l.received.qty + l.fromBranches.qty - l.sold.qty - l.boss.qty - l.toBranches.qty - l.damaged.qty + l.adjust.qty;
+      assert.equal(q, l.closing.qty, `${l.line}: units add up`);
+      const v = l.opening.value + l.received.value + l.fromBranches.value - l.sold.value - l.boss.value - l.toBranches.value - l.damaged.value + l.adjust.value;
+      assert.ok(Math.abs(v - l.closing.value) < 0.05, `${l.line}: value adds up (${v} vs ${l.closing.value})`);
+    }
+  }
+  assert.equal(rep.totals.boss.qty, 1);
+  assert.equal(all.totals.opening.qty, 0, 'before anything, stock was 0');
+  assert.ok(all.totals.sales.money > 0 && all.accounts.sales > 0);
+  assert.ok(typeof all.accounts.collectionRate === 'number' && all.accounts.collectionRate <= 100);
+  assert.equal(all.lines.length, 16);
+  assert.equal((await call('cashier', 'GET', `/reports/stock-summary?from=${from}&to=${to}`)).status, 403);
+  // the owner records his own: confirmed straight away
+  const own = await ok('owner', 'POST', `/boss-collections?locationId=${(await pool.query("SELECT location_id FROM users WHERE username = 'sani'")).rows[0].location_id}`, { lines: [{ productId: ids.a, qty: 1 }], locationId: (await pool.query("SELECT location_id FROM users WHERE username = 'sani'")).rows[0].location_id });
+  assert.equal(own.collection.status, 'confirmed');
+});
+
 test('stock take: count, gaps, apply corrects stock; sales during count are kept', async () => {
   const st = await ok('manager', 'POST', '/stock-takes', { title: 'November count' });
   const id = st.stockTake.id;
@@ -999,14 +1046,14 @@ test('phone notifications: turn on, chat and branch alerts reach the right phone
 test('two copies of the same change arriving together are saved once', async () => {
   const pid = (await pool.query('SELECT id FROM products LIMIT 1')).rows[0];
   const body = { clientId: 'race-chat-1', body: 'race test' };
-  const rs = await Promise.all([1, 2, 3, 4].map(() => call('manager', 'POST', '/chat', body)));
+  const rs = await Promise.all([1, 2, 3, 4].map(() => call('owner', 'POST', '/chat', body)));
   assert.ok(rs.every((r) => r.status < 300 || r.code === 'in_progress'), JSON.stringify(rs.map((r) => r.status)));
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM chat_messages WHERE body = 'race test'")).rows[0].n, 1);
   // a failed change can be tried again with the same clientId
-  const bad1 = await call('manager', 'POST', '/chat', { clientId: 'race-empty', body: '' });
+  const bad1 = await call('owner', 'POST', '/chat', { clientId: 'race-empty', body: '' });
   assert.equal(bad1.status, 400);
   assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM request_log WHERE client_id = 'race-empty'")).rows[0].n, 0, 'failure is not remembered');
-  const good = await call('manager', 'POST', '/chat', { clientId: 'race-empty', body: 'now ok' });
+  const good = await call('owner', 'POST', '/chat', { clientId: 'race-empty', body: 'now ok' });
   assert.ok(good.status < 300 && !good.duplicate);
   void pid;
 });
